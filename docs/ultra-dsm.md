@@ -7,7 +7,7 @@ CPU and GPU. The browser/WASM planner is unaffected and stays the default.
 
 ```bash
 git submodule update --init splat
-python3 -m venv .venv-ultra && . .venv-ultra/bin/activate
+python3 -m venv .venv && . .venv/bin/activate
 pip install -r backend/requirements-ultra.txt
 bash engine/build_native.sh          # the GPU runner needs ocl-icd-opencl-dev
 uvicorn backend.ultra.main:app --port 8000

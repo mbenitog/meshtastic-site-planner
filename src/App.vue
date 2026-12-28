@@ -133,6 +133,10 @@
           <small class="text-[0.8125rem] text-ink-muted">{{ progressLabel() }}</small>
         </div>
 
+        <p class="mt-hint mb-2">
+          {{ store.splatParams.simulation.ultra_backend ? 'Measured surface' : 'Basic terrain, no buildings' }}
+          <template v-if="detailM(store.splatParams.simulation)">· {{ detailM(store.splatParams.simulation) }} m squares</template>
+        </p>
         <div class="flex gap-2">
           <button
             id="runSimulation"
@@ -175,6 +179,7 @@
 </template>
 
 <script setup lang="ts">
+import { detailM } from './ultraBackend.ts';
 import { ref, computed, onMounted } from 'vue';
 import Transmitter from './components/Transmitter.vue';
 import Receiver from './components/Receiver.vue';

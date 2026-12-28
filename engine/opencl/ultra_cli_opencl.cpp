@@ -320,11 +320,13 @@ int main(int argc, char **argv) {
     clGetDeviceInfo(pick.device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(global_mem), &global_mem, NULL);
     clGetDeviceInfo(pick.device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_alloc), &max_alloc, NULL);
     size_t surf_bytes = (size_t)params.width * (size_t)params.height * sizeof(int16_t);
-    /* Too big for the device: upload only the TX-to-tile bounding box, per tile. */
+    /* Too big for one buffer: every path starts at the TX, so split the surface
+     * there into four quadrants. If not even those fit, or for tiles astride
+     * two of them, upload just the TX-to-tile bounding box. */
     bool crop = surf_bytes > max_alloc || (double)surf_bytes > 0.7 * (double)global_mem;
     if (getenv("ULTRA_FORCE_CROP")) crop = true;
     fprintf(stderr, "opencl device: %s (%s), surface %zu MB%s\n", pick.name, fp64 ? "FP64" : "FP32",
-            surf_bytes >> 20, crop ? ", cropped per tile" : "");
+            surf_bytes >> 20, crop ? ", split at the transmitter" : "");
     cl_mem d_surf = NULL;
     if (!crop) {
         d_surf = clCreateBuffer(ctx, CL_MEM_READ_ONLY, surf_bytes, NULL, &e);
@@ -332,20 +334,50 @@ int main(int argc, char **argv) {
         CL_CHECK(clEnqueueWriteBuffer(q, d_surf, CL_TRUE, 0, surf_bytes, surface, 0, NULL, NULL));
     }
 
+    cl_mem quads[4] = {NULL, NULL, NULL, NULL};
+    int quad_col = -1, quad_row = -1;
+    bool use_quads = (double)surf_bytes <= 0.7 * (double)global_mem;
+    auto upload = [&](const UltraParams &p, int ox, int oy, int sw, int sh) -> cl_mem {
+        cl_mem m = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)sw * sh * sizeof(int16_t), NULL, &e);
+        CL_CHECK(e);
+        size_t zero[3] = {0, 0, 0}, host[3] = {(size_t)ox * 2, (size_t)oy, 0};
+        size_t region[3] = {(size_t)sw * 2, (size_t)sh, 1};
+        CL_CHECK(clEnqueueWriteBufferRect(q, m, CL_TRUE, zero, host, region, (size_t)sw * 2, 0,
+                                          (size_t)p.width * 2, 0, surface, 0, NULL, NULL));
+        return m;
+    };
+
     auto compute = [&](const UltraParams &p, const UltraTile &t, UltraOutput &out) -> bool {
         int ox = 0, oy = 0, sw = p.width, sh = p.height;
         cl_mem surf = d_surf;
+        bool temporary = false;
         if (crop) {
-            ox = std::min(p.tx_col, t.x0);
-            oy = std::min(p.tx_row, t.y0);
-            sw = std::max(p.tx_col, t.x0 + (t.w - 1) * t.step) - ox + 1;
-            sh = std::max(p.tx_row, t.y0 + (t.h - 1) * t.step) - oy + 1;
-            surf = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)sw * sh * sizeof(int16_t), NULL, &e);
-            CL_CHECK(e);
-            size_t zero[3] = {0, 0, 0}, host[3] = {(size_t)ox * 2, (size_t)oy, 0};
-            size_t region[3] = {(size_t)sw * 2, (size_t)sh, 1};
-            CL_CHECK(clEnqueueWriteBufferRect(q, surf, CL_TRUE, zero, host, region, (size_t)sw * 2, 0,
-                                              (size_t)p.width * 2, 0, surface, 0, NULL, NULL));
+            int x1 = t.x0 + (t.w - 1) * t.step, y1 = t.y0 + (t.h - 1) * t.step;
+            int right = t.x0 >= p.tx_col, below = t.y0 >= p.tx_row;
+            int qw = right ? p.width - p.tx_col : p.tx_col + 1;
+            int qh = below ? p.height - p.tx_row : p.tx_row + 1;
+            if (use_quads && (right || x1 <= p.tx_col) && (below || y1 <= p.tx_row) &&
+                (size_t)qw * qh * 2 <= max_alloc) {
+                if (quad_col != p.tx_col || quad_row != p.tx_row) {
+                    for (cl_mem &m : quads) { if (m) clReleaseMemObject(m); m = NULL; }
+                    quad_col = p.tx_col;
+                    quad_row = p.tx_row;
+                }
+                ox = right ? p.tx_col : 0;
+                oy = below ? p.tx_row : 0;
+                sw = qw;
+                sh = qh;
+                cl_mem &m = quads[right + 2 * below];
+                if (!m) m = upload(p, ox, oy, sw, sh);
+                surf = m;
+            } else {
+                ox = std::min(p.tx_col, t.x0);
+                oy = std::min(p.tx_row, t.y0);
+                sw = std::max(p.tx_col, x1) - ox + 1;
+                sh = std::max(p.tx_row, y1) - oy + 1;
+                surf = upload(p, ox, oy, sw, sh);
+                temporary = true;
+            }
         }
         size_t n = (size_t)t.w * (size_t)t.h;
         cl_mem d_sig = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, n * 2, NULL, &e);
@@ -398,7 +430,7 @@ int main(int argc, char **argv) {
         clReleaseMemObject(d_sig);
         clReleaseMemObject(d_mask);
         clReleaseMemObject(d_err);
-        if (crop) clReleaseMemObject(surf);
+        if (temporary) clReleaseMemObject(surf);
         return true;
     };
     return ultra_main_loop(argc, argv, params, compute);

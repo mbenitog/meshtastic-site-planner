@@ -40,7 +40,7 @@ def test_prefix_and_root():
     assert client.get("/health").json() == {"status": "ok"}
 
 
-@pytest.mark.parametrize("bad", [{"radius_km": 0}, {"radius_km": 500}, {"lat": 95}, {"surface_mode": "x"}])
+@pytest.mark.parametrize("bad", [{"radius_km": 0}, {"radius_km": 151}, {"lat": 95}, {"surface_mode": "x"}])
 def test_rejects_bad_requests(bad):
     assert client.post("/ultra-api/ultra/jobs", json=BASE | bad).status_code == 422
 
@@ -167,3 +167,23 @@ def test_elevation_probe(service):
     assert r["available"] and r["ground_m"] == r["surface_m"] == 100
     lat, lon = to_latlon(442450.0, 4477450.0)
     assert client.post("/ultra-api/elevation/probe", json={"lat": lat, "lon": lon}).json()["structure_m"] == 20
+
+
+def test_deleting_a_result_frees_its_space(service):
+    job = run()
+    url = f"/ultra-api/ultra/jobs/{job['job_id']}"
+    tile = "/ultra-api/ultra/tiles/{}/{}/{}.png".format(15, *tile_of(LAT, LON, 15))
+    assert client.get(tile, params={"jobs": job["job_id"]}).status_code == 200
+    assert client.delete(url).status_code == 204
+    assert not service.job_dir(job["job_id"]).exists()
+    assert client.get(url).status_code == client.delete(url).status_code == 404
+    assert run()["status"] == "coverage_ready"
+
+
+def test_results_of_older_versions_are_removed(service):
+    job = run()
+    service.jobs[job["job_id"]]["version"] = 1
+    service.persist(job["job_id"])
+    service.jobs.clear()
+    service.load_all()
+    assert not service.jobs and not service.job_dir(job["job_id"]).exists()

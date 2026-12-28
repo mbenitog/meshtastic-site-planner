@@ -1,3 +1,5 @@
+import gzip
+
 import httpx
 import numpy as np
 import pytest
@@ -5,7 +7,9 @@ import pytest
 from backend.ultra import ign
 from backend.ultra.geo import to_latlon, to_xy
 from backend.ultra.ign import IgnClient, IgnError, parse_arcgrid
-from backend.ultra.surface import SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SurfaceBuilder
+from backend.ultra.surface import (
+    MAX_CELLS, SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, SurfaceBuilder, resolution_for,
+)  # fmt: skip
 
 from .conftest import FakeIgn
 
@@ -99,3 +103,39 @@ def test_vegetation_leaves_a_clearing_at_the_mast(fake_ign):
     assert g.values[row, col] == 100 and g.vegetation[row, col] == 0
     assert g.values[row, col + 8] == 110 and g.vegetation[row, col + 8] == 10
     assert g.sources[row, col] == SRC_VEGETATION
+
+
+def test_detail_follows_the_radius():
+    assert [resolution_for(km * 1000) for km in (0.05, 30, 50, 50.1, 100, 150)] == [2.5, 2.5, 2.5, 5, 5, 10]
+    assert all(2 * km * 1000 / resolution_for(km * 1000) + 1 <= MAX_CELLS for km in range(1, 151))
+    # Searches add up to 15 km around the radius.
+    assert all(2 * km * 1000 / resolution_for(km * 1000, search=True) + 1 <= 24001 for km in range(1, 166))
+
+
+@pytest.mark.parametrize("res", [5.0, 10.0, 12.5])
+def test_coarse_grid_lines_up(fake_ign, res):
+    size = 1000 * res
+    lat, lon = to_latlon(35 * size, 358 * size)
+    g = SurfaceBuilder(fake_ign).build(lat=lat, lon=lon, radius_m=40 * res, resolution=res)
+    rows, cols = np.nonzero(g.values == 120)
+    xs, ys = g.min_x + cols * res, g.max_y - rows * res
+    assert rows.size and xs.max() == 35 * size - res / 2 and ys.max() == 358 * size - res / 2
+
+
+def test_world_terrain_beyond_the_border(tmp_path):
+    client = FakeIgn(tmp_path, missing={"dtm", "mdsn_e025", "mdsn_v025", "mds05"})
+    g = SurfaceBuilder(client).build(lat=CORNER[0], lon=CORNER[1], radius_m=50)
+    assert np.all(g.values == 55) and np.all(g.sources == SRC_WORLD)
+
+
+def test_world_tile_lookup(tmp_path, monkeypatch):
+    tile = np.zeros((5, 5), dtype=">i2")
+    tile[0, 0], tile[4, 4], tile[2, 2] = 700, 300, -50  # NW, SE, middle
+
+    def answer(request):
+        found = request.url.path.endswith("/N39/N39W008.hgt.gz")
+        return httpx.Response(200, content=gzip.compress(tile.tobytes())) if found else httpx.Response(404)
+
+    client = _client(tmp_path, monkeypatch, answer)
+    lat, lon = np.array([39.99, 39.01, 39.5, 45.5]), np.array([-7.99, -7.01, -7.5, -7.5])
+    assert client.world_heights(lat, lon).tolist() == [700, 300, 0, 0]

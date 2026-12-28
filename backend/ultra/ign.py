@@ -1,6 +1,8 @@
-"""IGN elevation layers, downloaded and cached in fixed 2.5 km blocks.
+"""IGN elevation layers, downloaded and cached in fixed blocks of 1000 x 1000
+cells: 2.5 km at full detail, larger for coarser grids (the server then picks
+the nearest original cell, which leaves heights unbiased).
 
-Every request covers a block whose corners are multiples of 2500 m and asks the
+Every request covers a block whose corners are multiples of its size and asks the
 server for an exact cell size. That matters for two reasons:
 
 * Blocks do not depend on where the transmitter is, so moving it (or planning a
@@ -14,7 +16,9 @@ buildings used to vanish from a surface without anyone noticing.
 
 from __future__ import annotations
 
+import gzip
 import logging
+import math
 import os
 import re
 import threading
@@ -27,16 +31,23 @@ import numpy as np
 
 logger = logging.getLogger("uvicorn.error")
 
-BLOCK_M = 2500
+BLOCK_CELLS = 1000
+NATIVE_M = 2.5
 MDS_URL = "https://wcs-mds.idee.es/mds"
 MDT_URL = "https://servicios.idee.es/wcs-inspire/mdt"
+WORLD_URL = "https://elevation-tiles-prod.s3.amazonaws.com/skadi"
 EPSG_URI = "http://www.opengis.net/def/crs/EPSG/0/"
 
-# Cells per block side of each layer.
+# Finest useful cell of each layer, metres.
 #   dtm: bare-earth height, 5 m source interpolated to 2.5 m by the server
 #   mdsn_e025 / mdsn_v025: building / vegetation height above ground, 2.5 m
 #   mds05: absolute surface height, 5 m
-LAYERS = {"dtm": 1000, "mdsn_e025": 1000, "mdsn_v025": 1000, "mds05": 500}
+LAYERS = {"dtm": 2.5, "mdsn_e025": 2.5, "mdsn_v025": 2.5, "mds05": 5.0}
+
+
+def block_cells(layer: str, res: float) -> int:
+    """Cells per side of a layer's block in a grid of ``res`` metres."""
+    return round(BLOCK_CELLS * res / max(res, LAYERS[layer]))
 
 RETRIES = 5
 
@@ -80,6 +91,8 @@ class IgnClient:
         self.concurrency = int(os.environ.get("IGN_DOWNLOAD_CONCURRENCY", "16"))
         self._http: httpx.Client | None = None
         self._lock = threading.Lock()
+        self._world: dict[tuple[int, int], np.ndarray | None] = {}
+        self._world_lock = threading.Lock()
 
     def _client(self) -> httpx.Client:
         with self._lock:
@@ -92,13 +105,13 @@ class IgnClient:
                 )
             return self._http
 
-    def block(self, layer: str, crs: str, bx: int, by: int) -> np.ndarray:
+    def block(self, layer: str, crs: str, bx: int, by: int, res: float = NATIVE_M) -> np.ndarray:
         """Block (bx, by) of a layer: a float32 array, row 0 = north. Blocks
         that are entirely zero (sea, or never surveyed) come back empty.
 
         On disk: zlib-compressed int16 in steps of 0.2 m (reaches 6500 m)."""
-        path = self.cache_dir / crs.replace(":", "") / layer / f"{bx}_{by}.z"
-        n = LAYERS[layer]
+        path = self.cache_dir / crs.replace(":", "") / (layer if res == NATIVE_M else f"{layer}_{res:g}m") / f"{bx}_{by}.z"
+        n = block_cells(layer, res)
         try:
             raw = zlib.decompress(path.read_bytes())
             if not raw:
@@ -108,7 +121,7 @@ class IgnClient:
             pass
         except (ValueError, zlib.error) as exc:
             logger.warning("Discarding unreadable IGN cache block %s: %s", path, exc)
-        arr = self._download(layer, crs, bx, by)
+        arr = self._download(layer, crs, bx, by, res)
         packed = np.rint(arr * 5.0).astype("<i2")
         if not packed.any():
             packed = packed[:0]
@@ -118,33 +131,85 @@ class IgnClient:
         tmp.replace(path)
         return packed * np.float32(0.2) if packed.size else np.zeros((0, 0), dtype=np.float32)
 
-    def _download(self, layer: str, crs: str, bx: int, by: int) -> np.ndarray:
-        x0, y0 = bx * BLOCK_M, by * BLOCK_M
+    def _download(self, layer: str, crs: str, bx: int, by: int, res: float) -> np.ndarray:
+        size = round(BLOCK_CELLS * res)
+        x0, y0 = bx * size, by * size
         epsg = crs.split(":")[1]
         base, coverage = (MDT_URL, f"Elevacion{epsg}_5") if layer == "dtm" else (MDS_URL, layer)
-        n = LAYERS[layer]
+        n = block_cells(layer, res)
         url = (
             f"{base}?service=WCS&version=2.0.1&request=GetCoverage&coverageId={coverage}"
-            f"&subset=x({x0},{x0 + BLOCK_M})&subset=y({y0},{y0 + BLOCK_M})"
+            f"&subset=x({x0},{x0 + size})&subset=y({y0},{y0 + size})"
             f"&subsettingcrs={EPSG_URI}{epsg}&outputcrs={EPSG_URI}{epsg}"
             f"&scalesize=x({n}),y({n})&format=application/asc"
         )
+        arr = self._fetch(url, f"IGN {layer} block {bx},{by}", lambda r: parse_arcgrid(r.text, n))
+        return np.zeros((0, 0), dtype=np.float32) if arr is None else arr
+
+    def _fetch(self, url: str, what: str, parse):
+        """GET with retries; None where the service has nothing."""
         error: Exception | None = None
         for attempt in range(RETRIES):
             if attempt:
                 time.sleep(min(8.0, 2.0 ** (attempt - 1)))
             try:
                 r = self._client().get(url)
-                if r.status_code >= 400 and _is_out_of_extent(r.text):
-                    return np.zeros((0, 0), dtype=np.float32)
+                if r.status_code == 404 or (r.status_code >= 400 and _is_out_of_extent(r.text)):
+                    return None
                 r.raise_for_status()
-                return parse_arcgrid(r.text, n)
-            except (httpx.HTTPError, ValueError) as exc:
+                return parse(r)
+            except (httpx.HTTPError, ValueError, OSError, EOFError) as exc:
                 error = exc
         raise IgnError(
-            f"IGN did not deliver {layer} block {bx},{by} after {RETRIES} attempts: {error}. "
-            "Blocks already downloaded are cached; run the job again to continue."
+            f"Could not download {what} after {RETRIES} attempts: {error}. "
+            "What was already downloaded is cached; run the job again to continue."
         )
+
+    def world_heights(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+        """Bare-earth height from the global 30 m model (SRTM and others), for
+        land outside Spain. Sea and unknown places are 0."""
+        out = np.zeros(lat.shape, dtype=np.float32)
+        la, lo = np.floor(lat).astype(int), np.floor(lon).astype(int)
+        for a, b in {*zip(la.ravel().tolist(), lo.ravel().tolist())}:
+            here = (la == a) & (lo == b)
+            tile = self._world_tile(a, b)
+            if tile is None:
+                continue
+            n = tile.shape[0] - 1
+            row = np.rint((a + 1 - lat[here]) * n).astype(int)
+            col = np.rint((lon[here] - b) * n).astype(int)
+            out[here] = np.maximum(tile[row, col], 0)
+        return out
+
+    def _world_tile(self, lat: int, lon: int) -> np.ndarray | None:
+        with self._world_lock:  # several blocks need the same tile at once
+            return self._load_world_tile(lat, lon)
+
+    def _load_world_tile(self, lat: int, lon: int) -> np.ndarray | None:
+        if (lat, lon) in self._world:
+            return self._world[lat, lon]
+        row = f"{'N' if lat >= 0 else 'S'}{abs(lat):02d}"
+        name = f"{row}{'E' if lon >= 0 else 'W'}{abs(lon):03d}"
+        path = self.cache_dir / "world" / f"{name}.hgt.gz"
+        if not path.exists():
+            def check(r: httpx.Response) -> bytes:
+                gzip.decompress(r.content)
+                return r.content
+
+            data = self._fetch(f"{WORLD_URL}/{row}/{name}.hgt.gz", f"terrain tile {name}", check)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(data or b"")
+            tmp.replace(path)
+        raw = path.read_bytes()
+        tile = None
+        if raw:
+            tile = np.frombuffer(gzip.decompress(raw), dtype=">i2")
+            tile = tile.reshape(math.isqrt(tile.size), -1)
+        self._world[lat, lon] = tile
+        while len(self._world) > 12:
+            self._world.pop(next(iter(self._world)))
+        return tile
 
 
 def _is_out_of_extent(body: str) -> bool:

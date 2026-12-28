@@ -9,7 +9,7 @@ Este documento detalla todas las variables de entorno configurables en el proyec
 | Variable | Por defecto | Descripción |
 | :--- | :--- | :--- |
 | `IGN_DOWNLOAD_CONCURRENCY` | `16` | Descargas simultáneas al IGN. |
-| `ULTRA_JOB_DIR` | `.cache/ultra-jobs` | Carpeta de resultados. Uno de 30 km ocupa unos 1,6 GB. |
+| `ULTRA_JOB_DIR` | `.cache/ultra-jobs` | Carpeta de resultados. Uno grande ocupa unos cientos de MB, y durante el cálculo hasta 8 GB más. |
 | `ULTRA_KEEP_GB` | `15` | Espacio máximo para resultados. Al superarlo se borran los más antiguos. |
 
 Los bloques descargados se guardan en `.cache/ign-blocks` y no caducan. Los de
@@ -31,7 +31,6 @@ un radio de 30 km ocupan unos 220 MB.
 | Variable | Por defecto | Descripción |
 | :--- | :--- | :--- |
 | `ULTRA_API_PREFIX` | `/ultra-api` | Prefijo de las rutas. |
-| `ULTRA_MAX_RADIUS_KM` | `50` | Radio máximo que admite la API (la web ofrece hasta 30). |
 
 ---
 

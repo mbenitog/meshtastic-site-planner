@@ -1,8 +1,8 @@
 """Coverage grids: computing them, and reading them back at any scale.
 
-A finished job keeps ``signal_0.bin`` (dBm x 10, int16, NO_SIGNAL outside the
-radius) plus overviews ``signal_1.bin``, ``signal_2.bin``... each half the size
-of the previous one. Everything the browser shows is read from the level that
+A finished job keeps the grid (dBm x 10, int16, NO_SIGNAL outside the radius)
+plus overviews, each half the size of the previous one, in a compressed file
+(signalfile.py). Everything the browser shows is read from the level that
 matches the zoom, so nobody ever has to load the full grid."""
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import math
 import shutil
 import threading
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -21,6 +20,7 @@ import numpy as np
 from .artifacts import SurfaceArtifact, write_json
 from .engine import NO_SIGNAL, Engine, Tile, run_work, runner_args
 from .geo import to_xy
+from .signalfile import SignalReader, SignalWriter, open_signal, write_index
 
 
 def plan_tiles(width: int, height: int) -> list[Tile]:
@@ -42,6 +42,14 @@ def level_count(width: int, height: int) -> int:
     while max(width, height) >> (n - 1) > 512 and n < 11:
         n += 1
     return n
+
+
+def level_shapes(width: int, height: int) -> tuple[tuple[int, int], ...]:
+    return tuple((-(-height >> k), -(-width >> k)) for k in range(level_count(width, height)))
+
+
+# Overviews made tile by tile; coarser ones are made from the last of these.
+TILE_LEVELS = 3
 
 
 def halve(a: np.ndarray) -> np.ndarray:
@@ -85,7 +93,7 @@ def compute_coverage(
     cancel: threading.Event,
     progress: Callable[[int, int], None],
 ) -> dict:
-    """Compute every tile into signal_*.bin. Finished tiles leave a marker, so
+    """Compute every tile into the signal file. Finished tiles leave a marker, so
     an interrupted job carries on where it stopped."""
     w, h = artifact.width, artifact.height
     col, row = artifact.cell_of(*to_xy(request["lat"], request["lon"], artifact.crs))
@@ -94,16 +102,11 @@ def compute_coverage(
     marks = out / "tiles_done"
     marks.mkdir(exist_ok=True)
 
-    levels: list[np.memmap] = []
-    for k in range(level_count(w, h)):
-        path = out / f"signal_{k}.bin"
-        shape = (-(-h >> k), -(-w >> k))
-        if not path.exists() or path.stat().st_size != shape[0] * shape[1] * 2:
-            for m in marks.iterdir():
-                m.unlink()
-            with path.open("wb") as fp:
-                fp.truncate(shape[0] * shape[1] * 2)
-        levels.append(np.memmap(path, dtype="<i2", mode="r+", shape=shape))
+    shapes = level_shapes(w, h)
+    writer = SignalWriter(out / "signal.bin")
+    if not writer.path.exists():
+        for m in marks.iterdir():
+            m.unlink()
     canopy = None
     if artifact.vegetation_path:
         canopy = np.memmap(artifact.vegetation_path, dtype=np.uint8, mode="r", shape=(h, w))
@@ -116,22 +119,21 @@ def compute_coverage(
 
     def store(tile: Tile, data: np.ndarray, errors: list[int]) -> None:
         nonlocal done
-        for k, level in enumerate(levels):
+        rows, cols = np.nonzero(data >= threshold)
+        far = 0
+        if rows.size:
+            far = int(((cols + tile.x0 - col).astype(np.int64) ** 2 + (rows + tile.y0 - row).astype(np.int64) ** 2).max())
+        stats = {
+            "covered": int(rows.size),
+            "computed": int((data != NO_SIGNAL).sum()),
+            "far2": far,
+            "errors": errors,
+            "chunks": [],
+        }
+        for k in range(min(TILE_LEVELS, len(shapes))):
             if k:
                 data = halve(data)
-            y, x = tile.y0 >> k, tile.x0 >> k
-            level[y : y + data.shape[0], x : x + data.shape[1]] = data
-            if k == 0:
-                rows, cols = np.nonzero(data >= threshold)
-                far = 0
-                if rows.size:
-                    far = int(((cols + tile.x0 - col).astype(np.int64) ** 2 + (rows + tile.y0 - row).astype(np.int64) ** 2).max())
-                stats = {
-                    "covered": int(rows.size),
-                    "computed": int((data != NO_SIGNAL).sum()),
-                    "far2": far,
-                    "errors": errors,
-                }
+            stats["chunks"] += writer.write(k, tile.y0 >> k, tile.x0 >> k, data)
         write_json(marks / f"{tile.name}.json", stats)
         with lock:
             done += 1
@@ -156,10 +158,17 @@ def compute_coverage(
         else:
             pending.append(t)
     run_work(engine, runner_args(artifact, request), pending, handle, cancel)
-    for level in levels:
-        level.flush()
 
     parts = [json.loads(p.read_text()) for p in marks.glob("*.json")]
+    chunks = [c for p in parts for c in p["chunks"]]
+    index = out / "signal_index.npz"
+    write_index(index, list(shapes), chunks)
+    if len(shapes) > TILE_LEVELS:
+        data = SignalReader(out, list(shapes)).read_level(TILE_LEVELS - 1)
+        for k in range(TILE_LEVELS, len(shapes)):
+            data = halve(data)
+            chunks += writer.write(k, 0, 0, data)
+        write_index(index, list(shapes), chunks)
     covered, computed = sum(p["covered"] for p in parts), sum(p["computed"] for p in parts)
     cell = artifact.resolution_m
     meta = {
@@ -167,7 +176,7 @@ def compute_coverage(
         "engine": engine.label,
         "width": w,
         "height": h,
-        "levels": len(levels),
+        "levels": len(shapes),
         "resolution_m": cell,
         "crs": artifact.crs,
         "min_x": artifact.min_x,
@@ -205,28 +214,23 @@ class Coverage:
         meta = json.loads((job_dir / "coverage.meta.json").read_text(encoding="utf-8"))
         return cls(job_dir, meta, request["lat"], request["lon"], request["radius_km"] * 1000.0)
 
-    def level(self, k: int) -> np.memmap:
-        shape = (-(-self.meta["height"] >> k), -(-self.meta["width"] >> k))
-        return _memmap(str(self.dir / f"signal_{k}.bin"), shape)
+    @property
+    def signal(self) -> SignalReader:
+        return open_signal(self.dir, level_shapes(self.meta["width"], self.meta["height"]))
 
     def sample(self, x: np.ndarray, y: np.ndarray, spacing_m: float) -> np.ndarray:
         """Signal (dBm x 10, int16) at projected points spaced about
         ``spacing_m`` apart; NO_SIGNAL outside the grid."""
         res = self.meta["resolution_m"]
         k = min(self.meta["levels"] - 1, max(0, int(math.log2(max(spacing_m / res, 1.0)) + 0.25)))
-        grid = self.level(k)
+        height, width = self.signal.shapes[k]
         size = res * (1 << k)
         col = np.floor((x - (self.meta["min_x"] - res / 2)) / size).astype(np.int64)
         row = np.floor(((self.meta["max_y"] + res / 2) - y) / size).astype(np.int64)
-        ok = (col >= 0) & (row >= 0) & (col < grid.shape[1]) & (row < grid.shape[0])
+        ok = (col >= 0) & (row >= 0) & (col < width) & (row < height)
         out = np.full(x.shape, NO_SIGNAL, dtype=np.int16)
-        out[ok] = grid[row[ok], col[ok]]
+        out[ok] = self.signal.take(k, row[ok], col[ok])
         return out
-
-
-@lru_cache(maxsize=128)
-def _memmap(path: str, shape: tuple[int, int]) -> np.memmap:
-    return np.memmap(path, dtype="<i2", mode="r", shape=shape)
 
 
 def write_preview(cov: Coverage, out: Path, max_dim: int = 1200) -> dict:

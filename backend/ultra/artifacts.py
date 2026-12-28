@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from .geo import PENINSULA, to_latlon
-from .surface import SRC_BUILDINGS, SRC_DTM, SRC_MDS05, SRC_VEGETATION, SurfaceBuilder, SurfaceGrid, SurfaceMode
+from .surface import SRC_BUILDINGS, SRC_DTM, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, SurfaceBuilder, SurfaceGrid, SurfaceMode
 
 
 def sanitize_for_json(data: Any) -> Any:
@@ -36,6 +36,7 @@ SOURCE_LABELS = {
     SRC_BUILDINGS: "dtm_plus_mdsn_e025",
     SRC_VEGETATION: "dtm_plus_mdsn_v025",
     SRC_MDS05: "dtm_plus_mds05",
+    SRC_WORLD: "world_30m",
 }
 
 
@@ -83,6 +84,7 @@ def build_surface_artifact(
     lon: float,
     radius_m: float,
     mode: SurfaceMode,
+    resolution: float | None = None,
     progress=None,
     cancelled=lambda: False,
 ) -> SurfaceArtifact:
@@ -94,7 +96,8 @@ def build_surface_artifact(
         return np.memmap(veg if dtype == "u1" else data, dtype=dtype, mode="w+", shape=shape)
 
     grid = builder.build(
-        lat=lat, lon=lon, radius_m=radius_m, mode=mode, allocate=allocate, progress=progress, cancelled=cancelled
+        lat=lat, lon=lon, radius_m=radius_m, mode=mode, resolution=resolution,
+        allocate=allocate, progress=progress, cancelled=cancelled,
     )
     return describe_surface(grid, data, out_dir / "surface_meta.json", veg if grid.vegetation is not None else None)
 

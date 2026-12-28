@@ -17,13 +17,14 @@ from .artifacts import build_surface_artifact, load_surface_artifact, write_json
 from .coverage import Coverage, compute_coverage, write_preview
 from .engine import find_engine
 from .network import find_best_sites
-from .surface import Cancelled, SurfaceBuilder
+from .signalfile import forget_signals
+from .surface import Cancelled, SurfaceBuilder, resolution_for
 
 logger = logging.getLogger("uvicorn.error")
 
 JOB_ROOT = Path(os.environ.get("ULTRA_JOB_DIR", ".cache/ultra-jobs"))
 # Bump when results stop being comparable with earlier ones.
-RESULT_VERSION = 2
+RESULT_VERSION = 3
 ACTIVE = {"queued", "building_surface", "running_native"}
 READY = "coverage_ready"
 
@@ -51,7 +52,10 @@ def load_all() -> None:
             job = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if job.get("version") != RESULT_VERSION or path.parent.name in jobs:
+        if path.parent.name in jobs:
+            continue
+        if job.get("version") != RESULT_VERSION:
+            shutil.rmtree(path.parent, ignore_errors=True)  # unusable now, and large
             continue
         if job["status"] in ACTIVE:
             job |= {"status": "failed", "error": "The server stopped while this job was running."}
@@ -102,6 +106,24 @@ def cancel(job_id: str) -> None:
         _cancels[job_id].set()
 
 
+def delete(job_id: str) -> None:
+    """Forget a job and free its disk space; a running one is cancelled."""
+    cancel(job_id)
+    with _lock:
+        if jobs[job_id]["status"] in ACTIVE:
+            jobs[job_id]["delete"] = True  # run() does it once the work stops
+        else:
+            _remove(job_id)
+
+
+def _remove(job_id: str) -> None:
+    with _lock:
+        jobs.pop(job_id, None)
+        _cancels.pop(job_id, None)
+    shutil.rmtree(job_dir(job_id), ignore_errors=True)
+    forget_signals()
+
+
 def _ensure_thread() -> None:
     global _thread
     if _thread is None or not _thread.is_alive():
@@ -127,15 +149,21 @@ def run(job_id: str) -> None:
     except Exception as exc:  # noqa: BLE001 - reported to the user
         logger.exception("Job %s failed", job_id)
         job |= {"status": "failed", "error": str(exc), "message": str(exc)}
-    persist(job_id)
+    if job.get("delete"):
+        _remove(job_id)
+    else:
+        persist(job_id)
 
 
 def _execute(job_id: str, job: dict, cancelled: threading.Event) -> None:
     request, out = job["request"], job_dir(job_id)
     best_site = job["kind"] == "best_site"
     radius_km = request["radius_km"] + (request["search_radius_km"] if best_site else 0.0)
-    cells = (radius_km * 2000.0 / 2.5 + 1) ** 2
-    make_room(job_id, int(cells * 6))
+    resolution = resolution_for(radius_km * 1000.0, search=best_site)
+    cells = (radius_km * 2000.0 / resolution + 1) ** 2
+    # Surface (2 bytes a cell), canopy (1), and the compressed result.
+    make_room(job_id, int(cells * 3.5))
+    forget_signals()  # this id may be computed again
     engine = find_engine()
     started = time.perf_counter()
 
@@ -160,6 +188,7 @@ def _execute(job_id: str, job: dict, cancelled: threading.Event) -> None:
         lon=request["lon"],
         radius_m=radius_km * 1000.0,
         mode=request["surface_mode"],
+        resolution=resolution,
         progress=report("terrain", 0.0, 0.4, "Preparing the measured surface."),
         cancelled=cancelled.is_set,
     )
@@ -205,9 +234,7 @@ def make_room(job_id: str, needed: int) -> None:
         if total + needed <= keep:
             break
         logger.info("Removing old result %s to make room", j)
-        shutil.rmtree(job_dir(j), ignore_errors=True)
-        with _lock:
-            del jobs[j]
+        _remove(j)
         total -= sizes[j]
     free = shutil.disk_usage(job_dir(job_id)).free
     if free < needed + 2e9:

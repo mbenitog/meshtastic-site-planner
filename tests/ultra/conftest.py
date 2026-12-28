@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from backend.ultra import jobs as store
-from backend.ultra.ign import LAYERS, IgnClient
+from backend.ultra.ign import IgnClient, block_cells
 from backend.ultra.surface import SurfaceBuilder
 
 
@@ -15,9 +15,12 @@ class FakeIgn(IgnClient):
         self.missing = set(missing)
         self.downloads = []
 
-    def _download(self, layer, crs, bx, by):
+    def world_heights(self, lat, lon):
+        return np.full(lat.shape, 55, dtype=np.float32)
+
+    def _download(self, layer, crs, bx, by, res):
         self.downloads.append((layer, crs, bx, by))
-        n = LAYERS[layer]
+        n = block_cells(layer, res)
         a = np.zeros((n, n), dtype=np.float32)
         if layer in self.missing:
             return a

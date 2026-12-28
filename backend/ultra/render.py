@@ -140,7 +140,7 @@ def write_export(cov: Coverage, out: Path, style: Style, max_dim: int = 8000) ->
     k = 0
     while max(cov.meta["width"], cov.meta["height"]) >> k > max_dim:
         k += 1
-    grid = np.asarray(cov.level(k))
+    grid = cov.signal.read_level(k)
     res = cov.meta["resolution_m"]
     size = res * (1 << k)
     left, top = cov.meta["min_x"] - res / 2, cov.meta["max_y"] + res / 2

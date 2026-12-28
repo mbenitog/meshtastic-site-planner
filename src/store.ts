@@ -15,7 +15,7 @@ import type { WasmCoverageEngine } from './engine/WasmCoverageEngine.ts';
 import type { CoverageProgress } from './engine/CoverageEngine.ts';
 import { toEngineParams, type CoverageRequest, METERS_PER_FOOT, MAX_RADIUS_METERS } from './engine/params.ts';
 import { analyzeLink, type LinkAnalysis } from './engine/link.ts';
-import { loadParams, mergeParams, saveParams } from './persist.ts';
+import { firstUltraOffer, loadParams, mergeParams, saveParams } from './persist.ts';
 import {
   decodeSharedHash,
   decodeSharedQuery,
@@ -27,6 +27,7 @@ import {
 import { coverageStats } from './coverageStats.ts';
 import { TerrainService } from './terrain/TerrainService.ts';
 import {
+  deleteUltraJob,
   probeUltraElevation,
   runUltraBackend,
   SURFACE_MODES,
@@ -113,9 +114,10 @@ function getTerrain(): TerrainService {
 
 /** Map: backend per-cell source labels to short human-readable labels. */
 const SOURCE_LABEL: Record<string, string> = {
-  dtm_plus_mdsn_e025: '2.5 m',
+  dtm_plus_mdsn_e025: 'LiDAR',
   dtm_plus_mdsn_v025: 'veg',
   dtm_plus_mds05: '5 m',
+  world_30m: 'world 30 m',
   dtm_only: 'DTM',
   unknown: '?',
 };
@@ -156,7 +158,7 @@ function buildSitePopup(site: Site): HTMLElement {
     <div class="mt-popup-row"><span>Plot radius</span><span>${site.params.simulation.simulation_extent} km</span></div>
     <div class="mt-popup-row"><span>Coverage (≥ ${s.thresholdDbm} dBm)</span><span>${km2} km²</span></div>
     <div class="mt-popup-row"><span>Max usable range</span><span>${s.maxRangeKm.toFixed(1)} km</span></div>
-    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.ultra ? `<div class="mt-popup-row"><span>Surface</span><span>${esc(surfaceLabel(site.ultra.surfaceMode))}</span></div><div class="mt-popup-row"><span>2.5 m detail</span><span>${formatSourceCounts(site.ultra.sourceCounts)}</span></div>` : ''}
+    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.ultra ? `<div class="mt-popup-row"><span>Surface</span><span>${esc(surfaceLabel(site.ultra.surfaceMode))}</span></div><div class="mt-popup-row"><span>Height data</span><span>${formatSourceCounts(site.ultra.sourceCounts)}</span></div>` : ''}
     <div class="mt-popup-export">
       <span>Export</span>
       <button type="button" data-fmt="geojson">GeoJSON</button>
@@ -362,6 +364,7 @@ const useStore = defineStore('store', {
         const res = await probeUltraElevation(ultraBaseUrl(this.splatParams), lat, lon, ac.signal);
         if (ac.signal.aborted) return;
         this.elevationProbe = res;
+        if (res.available && firstUltraOffer()) this.splatParams.simulation.ultra_backend = true;
         lastProbedCoords = { lat, lon };
       } catch (err: any) {
         if (ac.signal.aborted) return;
@@ -791,6 +794,9 @@ const useStore = defineStore('store', {
         siteMarkers.get(removed.id)?.remove();
         siteMarkers.delete(removed.id);
         this.syncOverlays();
+        // Identical runs share one result on the server.
+        const { ultra } = removed;
+        if (ultra && !this.localSites.some((s: Site) => s.ultra?.jobId === ultra.jobId)) deleteUltraJob(ultra);
       }
     },
     /** Show/hide one site's overlay + marker (#61). */
@@ -1105,10 +1111,17 @@ const useStore = defineStore('store', {
             : undefined;
           const popup = new maplibregl.Popup({ closeButton: true, offset: 46 })
             .setDOMContent(buildSitePopup(site));
-          const marker = new maplibregl.Marker({ element: sitePinElement(elevText), anchor: 'bottom' })
+          const marker = new maplibregl.Marker({ element: sitePinElement(elevText), anchor: 'bottom', draggable: true })
             .setLngLat([request.lon, request.lat])
             .setPopup(popup)
             .addTo(map);
+          // Dragging it picks a new position: the pin of this result goes back to
+          // where it was computed and a new one stays where it was dropped.
+          marker.on('dragend', () => {
+            const { lat, lng } = marker.getLngLat();
+            marker.setLngLat([request.lon, request.lat]);
+            this.placeTransmitter(Number(lat.toFixed(6)), Number(wrapLon(lng).toFixed(6)));
+          });
           siteMarkers.set(id, marker);
         }
 

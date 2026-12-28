@@ -16,10 +16,9 @@ from .coverage import Coverage
 from .geo import to_latlon, to_xy
 from .network import combined_stats, compare_measurements
 from .render import Style, render_tile, write_export
-from .surface import SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SurfaceMode
+from .surface import SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, MAX_RADIUS_KM, SurfaceMode
 
 ULTRA_API_PREFIX = os.environ.get("ULTRA_API_PREFIX", "/ultra-api").rstrip("/")
-MAX_RADIUS_KM = float(os.environ.get("ULTRA_MAX_RADIUS_KM", "50"))
 
 router = APIRouter()
 
@@ -108,6 +107,7 @@ def elevation_probe(p: Point) -> dict:
         SRC_BUILDINGS: "2.5 m LiDAR (mdsn_e025)",
         SRC_VEGETATION: "2.5 m vegetation (mdsn_v025)",
         SRC_MDS05: "5 m surface (mds05)",
+        SRC_WORLD: "30 m world terrain",
     }
     nearby = None
     r, c = np.unravel_index(np.argmax(grid.values), grid.values.shape)
@@ -152,6 +152,12 @@ def get_job(job_id: str) -> dict:
     return _public(job_id)
 
 
+@router.delete("/ultra/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str) -> None:
+    _job(job_id)
+    store.delete(job_id)
+
+
 @router.post("/ultra/jobs/{job_id}/cancel")
 def cancel_job(job_id: str) -> dict:
     _job(job_id)
@@ -163,14 +169,6 @@ def cancel_job(job_id: str) -> dict:
 def get_preview(job_id: str) -> Response:
     """int16 dBm x 10 lat/lon grid described by ``coverage.preview``."""
     return FileResponse(_coverage(job_id).dir / "preview.bin", media_type="application/octet-stream")
-
-
-@router.get("/ultra/jobs/{job_id}/signal")
-def get_signal(job_id: str) -> Response:
-    """The full-resolution grid, for external tools."""
-    return FileResponse(
-        _coverage(job_id).dir / "signal_0.bin", media_type="application/octet-stream", filename="signal_i16le.bin"
-    )
 
 
 def _style(cmap: str, min_dbm: float, max_dbm: float, threshold: float) -> Style:

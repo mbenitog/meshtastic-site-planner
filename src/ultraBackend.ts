@@ -33,6 +33,21 @@ export const SURFACE_MODES: Array<{ value: UltraSurfaceMode; label: string }> = 
   { value: 'dtm_only', label: 'Bare terrain' },
 ];
 
+/** Range presets, km, and the cell the backend uses up to each (DETAIL in
+ * backend/ultra/surface.py). */
+export const RANGES = [
+  { km: 30, cellM: 2.5 },
+  { km: 50, cellM: 2.5 },
+  { km: 100, cellM: 5 },
+  { km: 150, cellM: 10 },
+];
+
+/** Size in metres of the squares a run with these settings will have. */
+export function detailM(s: SplatParams['simulation']): number | undefined {
+  if (!s.ultra_backend) return s.high_resolution ? 30 : 90;
+  return RANGES.find((r) => Number(s.simulation_extent) <= r.km)?.cellM;
+}
+
 export interface BestSite {
   lat: number;
   lon: number;
@@ -241,6 +256,11 @@ export async function findBestSites(
   };
   const job = await runJob(ultraBaseUrl(params), '/ultra/best-site', body, opts);
   return job.result?.sites ?? [];
+}
+
+/** Free the server's disk space. Best effort: old results also expire there. */
+export function deleteUltraJob(site: UltraSite): void {
+  void fetch(`${site.baseUrl}/ultra/jobs/${site.jobId}`, { method: 'DELETE' }).catch(() => undefined);
 }
 
 function styleQuery(display: DisplaySettings, sensitivityDbm: number): URLSearchParams {

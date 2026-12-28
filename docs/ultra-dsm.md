@@ -29,19 +29,22 @@ location /ultra-api/ {
 ## From request to map
 
 1. **Surface** (`ign.py`, `surface.py`). IGN's WCS layers are fetched in fixed
-   2.5 km blocks, cached for good and shared by every site:
+   blocks of 1000 x 1000 cells, cached for good and shared by every site:
    - `Elevacion*_5`: bare ground.
    - `mdsn_e025`, `mdsn_v025`: height of buildings and of vegetation, 2.5 m.
    - `mds05`: absolute surface, 5 m, used where the 2.5 m survey is missing.
 
    Mainland, Balearics, Ceuta and Melilla use EPSG:25830; the Canaries,
-   EPSG:4083. A download that keeps failing fails the job: it is never taken
+   EPSG:4083. Land beyond the border comes from the global 30 m terrain model,
+   without buildings. A download that keeps failing fails the job: it is never taken
    for flat ground.
+   The cell grows with the radius: 2.5 m up to 50 km, 5 m up to 100 and 10 m
+   up to 150.
 2. **Coverage** (`engine.py`, `coverage.py`). One persistent process per GPU
    takes tiles from a queue. The kernel walks each path directly over the
    surface in device memory. An interrupted job resumes when requested again.
-3. **Map** (`render.py`). `signal_0.bin` holds dBm x 10 at 2.5 m, and each
-   `signal_N.bin` halves it. Map tiles are rendered on request from the level
+3. **Map** (`render.py`). `signal.bin` holds the levels in compressed
+   chunks (`signalfile.py`), at full detail and repeatedly halved. Map tiles are rendered on request from the level
    that matches the zoom, so changing colours never recomputes anything and the
    browser never loads the whole grid.
 
@@ -71,7 +74,8 @@ Jobs run one at a time.
 | `GET /ultra/combined/stats?jobs=a,b` | Areas covered jointly, redundantly and by each node alone. |
 | `POST /ultra/jobs/{id}/measurements` | Compare readings (`lat`, `lon`, `rssi`, `snr`) with the prediction. |
 | `GET /ultra/jobs/{id}/export.zip` | Georeferenced PNG for GIS. |
-| `GET /ultra/jobs/{id}/preview`, `.../signal` | Raw grids. |
+| `GET /ultra/jobs/{id}/preview` | Small lat/lon grid. |
+| `DELETE /ultra/jobs/{id}` | Forget a result and free its space. |
 | `POST /elevation/probe` | Ground and surface height at a point. |
 
 Measurements: when RSSI is reported with a negative SNR the signal is taken as

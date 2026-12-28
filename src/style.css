@@ -83,6 +83,7 @@ body {
 
 #map {
   position: absolute;
+  overflow: clip; /* hidden would still let focusing a marker scroll it */
   inset: 0;
   height: 100vh;
   margin: 0;
@@ -608,65 +609,6 @@ body {
   background: #3aa0ff;
 }
 
-.mt-link-verdict {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  border-radius: 0.5rem;
-  padding: 0.4rem 0.6rem;
-  font-size: 0.85rem;
-  font-weight: 600;
-}
-
-.mt-link-verdict-dot {
-  width: 0.6rem;
-  height: 0.6rem;
-  border-radius: 50%;
-  background: currentColor;
-  flex: 0 0 auto;
-}
-
-.mt-verdict-good {
-  background: rgba(103, 234, 148, 0.14);
-  color: var(--mt-primary);
-}
-
-.mt-verdict-marginal {
-  background: rgba(245, 197, 24, 0.14);
-  color: #f5c518;
-}
-
-.mt-verdict-bad {
-  background: rgba(255, 92, 92, 0.14);
-  color: var(--mt-error);
-}
-
-.mt-link-stats {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.25rem 1rem;
-  margin: 0;
-}
-
-.mt-link-stats > div {
-  display: flex;
-  justify-content: space-between;
-  gap: 0.5rem;
-  font-size: 0.8125rem;
-  border-bottom: 1px solid var(--mt-outline-variant);
-  padding: 0.2rem 0;
-}
-
-.mt-link-stats dt {
-  color: var(--mt-on-surface-variant);
-  font-weight: 400;
-}
-
-.mt-link-stats dd {
-  margin: 0;
-  font-variant-numeric: tabular-nums;
-}
-
 .mt-pos {
   color: var(--mt-primary);
 }
@@ -675,13 +617,30 @@ body {
   color: var(--mt-error);
 }
 
-.mt-link-chart {
-  display: block;
-  width: 100%;
-  height: 120px;
-  background: var(--mt-surface-container-lowest);
-  border: 1px solid var(--mt-outline-variant);
-  border-radius: 0.5rem;
+.mt-link-tick {
+  position: absolute;
+  left: 4px;
+  transform: translateY(-50%);
+  font-size: 0.6875rem;
+  color: #fff;
+  text-shadow: 0 0 3px #000;
+  pointer-events: none;
+}
+
+.mt-link-key {
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  margin-right: 0.3rem;
+}
+
+.mt-link-dot {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #3aa0ff;
+  pointer-events: none;
 }
 
 .mt-link-axis {

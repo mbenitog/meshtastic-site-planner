@@ -60,6 +60,8 @@ export interface LinkProfilePoint {
   distanceKm: number;
   /** Ground elevation, meters (no clutter). */
   groundM: number;
+  /** Bare ground under buildings, when groundM includes them. */
+  bareM?: number;
 }
 
 export interface LinkResult {

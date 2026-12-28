@@ -40,6 +40,7 @@
     <div id="map" ref="map"></div>
 
     <MapLegend />
+    <LinkProfile :drawer-open="panelOpen" />
 
     <!-- First-run hint, shown until there's a site or it's dismissed. -->
     <div v-if="showOnboarding" class="pointer-events-none absolute inset-x-0 top-[116px] z-[1000] flex justify-center px-4 lg:top-[72px]">
@@ -191,6 +192,7 @@ import NetworkPlanning from './components/NetworkPlanning.vue';
 import AppDrawer from './components/ui/AppDrawer.vue';
 import Section from './components/ui/Section.vue';
 import MapLegend from './components/ui/MapLegend.vue';
+import LinkProfile from './components/ui/LinkProfile.vue';
 
 import { useStore } from './store.ts';
 import type { Site } from './types.ts';

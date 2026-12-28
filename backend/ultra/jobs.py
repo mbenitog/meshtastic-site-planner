@@ -18,7 +18,7 @@ from .coverage import Coverage, compute_coverage, write_preview
 from .engine import find_engine
 from .network import find_best_sites
 from .signalfile import forget_signals
-from .surface import Cancelled, SurfaceBuilder, resolution_for
+from .surface import VEGETATION_MODES, Cancelled, SurfaceBuilder, resolution_for
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -162,7 +162,8 @@ def _execute(job_id: str, job: dict, cancelled: threading.Event) -> None:
     resolution = resolution_for(radius_km * 1000.0, search=best_site)
     cells = (radius_km * 2000.0 / resolution + 1) ** 2
     # Surface (2 bytes a cell), canopy (1), and the compressed result.
-    make_room(job_id, int(cells * 3.5))
+    canopy = request["surface_mode"] in VEGETATION_MODES
+    make_room(job_id, int(cells * (3.5 if canopy else 2.5)))
     forget_signals()  # this id may be computed again
     engine = find_engine()
     started = time.perf_counter()

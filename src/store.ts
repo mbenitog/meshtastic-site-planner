@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 // import { useLocalStorage } from '@vueuse/core';
 import { randanimalSync } from 'randanimal';
 import maplibregl from 'maplibre-gl';
-import { type Site, type SplatParams } from './types.ts';
+import { type Site, type SplatParams, type UltraSite } from './types.ts';
 import { cloneObject, defaultUltraBackendUrl, generateUUID } from './utils.ts';
 import { draftPinElement, sitePinElement, targetPinElement } from './layers.ts';
 import { BASEMAPS, DEFAULT_BASEMAP, applyBasemap, emptyStyle } from './map/styles.ts';
@@ -14,7 +14,8 @@ import { canShareFiles, exportGeoJSON, exportKml, exportPngWorldFile, postCovera
 import type { WasmCoverageEngine } from './engine/WasmCoverageEngine.ts';
 import type { CoverageProgress } from './engine/CoverageEngine.ts';
 import { toEngineParams, type CoverageRequest, METERS_PER_FOOT, MAX_RADIUS_METERS } from './engine/params.ts';
-import { analyzeLink, type LinkAnalysis } from './engine/link.ts';
+import { analyzeLink, linkColor, type LinkAnalysis } from './engine/link.ts';
+import type { LinkProfilePoint } from './engine/core.ts';
 import { firstUltraOffer, loadParams, mergeParams, saveParams } from './persist.ts';
 import {
   decodeSharedHash,
@@ -24,10 +25,12 @@ import {
   clearSharedHash,
   clearSharedQuery,
 } from './permalink.ts';
-import { coverageStats } from './coverageStats.ts';
+import { coverageStats, levelAt } from './coverageStats.ts';
 import { TerrainService } from './terrain/TerrainService.ts';
 import {
   deleteUltraJob,
+  fetchUltraProfile,
+  fetchUltraSignal,
   probeUltraElevation,
   runUltraBackend,
   SURFACE_MODES,
@@ -59,6 +62,12 @@ let linkEscHandler: ((e: KeyboardEvent) => void) | undefined;
 let linkClickHandler: ((e: maplibregl.MapMouseEvent) => void) | undefined;
 let linkAbort: AbortController | undefined;
 const LINK_LINE_ID = 'mt-p2p-link';
+let linkDot: maplibregl.Marker | undefined;
+let mapClickTimer: ReturnType<typeof setTimeout> | undefined;
+// Level under the mouse.
+let hoverNext: { lat: number; lon: number } | undefined;
+let hoverBusy = false;
+let hoverGone = false;
 // Measure/ruler tool (#15).
 let measureControl: MeasureControl | undefined;
 let measureClickHandler: ((e: maplibregl.MapMouseEvent) => void) | undefined;
@@ -71,6 +80,15 @@ const SURVEY_ID = 'mt-survey';
 /** Wrap a longitude into [-180, 180). */
 function wrapLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180;
+}
+
+/** The site heard best at a point; the nearest one if none reaches it. */
+function strongest(levels: { site: Site; dbm: number | null }[], to?: { lat: number; lon: number }) {
+  const heard = levels.filter((l) => l.dbm !== null);
+  if (heard.length) return heard.reduce((a, b) => (b.dbm! > a.dbm! ? b : a));
+  const km = ({ site }: { site: Site }) =>
+    to ? haversineKm(site.params.transmitter.tx_lat, site.params.transmitter.tx_lon, to.lat, to.lon) : 0;
+  return levels.reduce((a, b) => (km(b) < km(a) ? b : a));
 }
 
 /** Great-circle distance in km (for sizing the link's terrain region). */
@@ -276,7 +294,12 @@ const useStore = defineStore('store', {
       /** Point-to-point link mode (#14). */
       linkTarget: null as { lat: number; lon: number } | null,
       linkAnalysis: null as LinkAnalysis | null,
-      linkAzimuthDeg: 0,
+      /** Node the link starts at. */
+      linkFrom: null as { lat: number; lon: number; name: string } | null,
+      /** The profile comes from the measured surface, buildings included. */
+      linkMeasured: false,
+      /** Best level under the mouse; null when there is nothing to read. */
+      hover: null as { site: Site; dbm: number | null } | null,
       linkState: 'idle' as 'idle' | 'placing' | 'computing' | 'done' | 'error',
       linkError: '' as string,
       /** Find-highpoint (#39) status. */
@@ -491,57 +514,123 @@ const useStore = defineStore('store', {
         linkEscHandler = undefined;
       }
     },
+    /** Level of every visible site at a point (dBm, null = out of its range). */
+    async siteLevels(lat: number, lon: number, signal?: AbortSignal): Promise<{ site: Site; dbm: number | null }[]> {
+      const sites = this.localSites.filter((s: Site) => s.visible !== false) as Site[];
+      const byServer = new Map<string, UltraSite[]>();
+      for (const { ultra } of sites) if (ultra) byServer.set(ultra.baseUrl, [...(byServer.get(ultra.baseUrl) ?? []), ultra]);
+      const levels: Record<string, number | null> = {};
+      await Promise.all(
+        [...byServer.values()].map(async (group) => Object.assign(levels, await fetchUltraSignal(group, lat, lon, signal)))
+      );
+      return sites.map((site) => ({
+        site,
+        dbm: site.ultra ? (levels[site.ultra.jobId] ?? null) : levelAt(site.result, lat, lon),
+      }));
+    },
+    /** Show the level under the mouse. One request at a time: while one is on
+     * its way only the latest position is remembered. */
+    async hoverAt(lat: number, lon: number) {
+      hoverNext = { lat, lon };
+      if (hoverBusy) return;
+      hoverBusy = true;
+      try {
+        while (hoverNext) {
+          const at: { lat: number; lon: number } = hoverNext;
+          hoverNext = undefined;
+          const levels = await this.siteLevels(at.lat, at.lon);
+          if (hoverGone) break;
+          this.hover = levels.length ? strongest(levels) : null;
+        }
+      } catch {
+        this.hover = null; // the server is away or no longer has the result
+      } finally {
+        hoverBusy = false;
+      }
+    },
     /** Set or move the link target, then (re)compute the link. */
     setLinkTarget(lat: number, lon: number) {
       this.linkTarget = { lat, lon };
-      this.drawLink();
       void this.computeLink();
     },
+    /** Profile and level from the node that is heard best at the target. */
     async computeLink() {
-      if (!this.linkTarget) return;
+      const to = this.linkTarget;
+      if (!to) return;
       linkAbort?.abort();
       linkAbort = new AbortController();
       const signal = linkAbort.signal;
       this.linkState = 'computing';
       this.linkError = '';
+      this.linkAnalysis = null;
       try {
-        const request = buildCoverageRequest(this.splatParams);
-        // The engine region is a disk around the TX; widen the radius so it
-        // reaches the target (plus margin), capped at the terrain-data limit.
-        const distKm = haversineKm(request.lat, request.lon, this.linkTarget.lat, this.linkTarget.lon);
-        request.radius = Math.min(MAX_RADIUS_METERS, (distKm * 1.2 + 2) * 1000);
-        request.high_resolution = false; // a single path doesn't need HD pages
-        const params = toEngineParams(request);
-        const target = {
-          lat: this.linkTarget.lat,
-          lon: this.linkTarget.lon,
-          altFeet: this.splatParams.receiver.rx_height / METERS_PER_FOOT,
-        };
-        const link = await (await getEngine()).runLink(params, target, { terrain: getTerrain(), signal });
+        const levels = await this.siteLevels(to.lat, to.lon, signal);
         if (signal.aborted) return;
-        this.linkAzimuthDeg = link.azimuthDeg;
+        // Without any simulation the link starts at the pin being placed.
+        const best = levels.length ? strongest(levels, to) : null;
+        const params: SplatParams = cloneObject(best ? best.site.params : this.splatParams);
+        const { transmitter: tx, receiver: rx } = params;
+        const measured = best ? Boolean(best.site.ultra) : params.simulation.ultra_backend;
+        this.linkFrom = { lat: tx.tx_lat, lon: tx.tx_lon, name: best ? tx.name : 'New position' };
+        this.linkMeasured = measured;
+        this.drawLink();
+
+        let profile: LinkProfilePoint[];
+        let dbm = best?.dbm ?? NaN;
+        if (measured) {
+          const radiusKm = best ? Number(params.simulation.simulation_extent) : undefined;
+          profile = await fetchUltraProfile(params, to, radiusKm, signal);
+          dbm -= rx.rx_gain; // already counted by the server, and again below
+        } else {
+          const request = buildCoverageRequest(params);
+          // The engine region is a disk around the TX; widen the radius so it
+          // reaches the target (plus margin), capped at the terrain-data limit.
+          const distKm = haversineKm(request.lat, request.lon, to.lat, to.lon);
+          request.radius = Math.min(MAX_RADIUS_METERS, (distKm * 1.2 + 2) * 1000);
+          request.high_resolution = false; // a single path doesn't need HD pages
+          const target = { ...to, altFeet: rx.rx_height / METERS_PER_FOOT };
+          const link = await (await getEngine()).runLink(toEngineParams(request), target, { terrain: getTerrain(), signal });
+          ({ profile, dbm } = link);
+        }
+        if (signal.aborted) return;
         this.linkAnalysis = analyzeLink({
-          profile: link.profile,
-          txHeightM: this.splatParams.transmitter.tx_height,
-          rxHeightM: this.splatParams.receiver.rx_height,
-          frequencyMhz: this.splatParams.transmitter.tx_freq,
-          dbm: link.dbm,
-          rxGainDbi: this.splatParams.receiver.rx_gain,
-          rxSensitivityDbm: this.splatParams.receiver.rx_sensitivity,
+          profile,
+          txHeightM: tx.tx_height,
+          rxHeightM: rx.rx_height,
+          frequencyMhz: tx.tx_freq,
+          dbm,
+          rxGainDbi: rx.rx_gain,
+          rxSensitivityDbm: rx.rx_sensitivity,
         });
         this.linkState = 'done';
         this.drawLink(); // recolor the line by viability
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (signal.aborted) return;
         this.linkError = error instanceof Error ? error.message : String(error);
         this.linkState = 'error';
       }
+    },
+    /** Mark a place along the link (0 = node, 1 = target) on the map. */
+    markOnLink(t: number | null) {
+      if (t === null || !map || !this.linkFrom || !this.linkTarget) {
+        linkDot?.remove();
+        return;
+      }
+      const { linkFrom: a, linkTarget: b } = this;
+      if (!linkDot) {
+        const element = document.createElement('div');
+        element.className = 'mt-link-dot';
+        linkDot = new maplibregl.Marker({ element });
+      }
+      linkDot.setLngLat([a.lon + (b.lon - a.lon) * t, a.lat + (b.lat - a.lat) * t]).addTo(map);
     },
     clearLink() {
       linkAbort?.abort();
       this.cancelPlaceTarget();
       this.linkTarget = null;
+      this.linkFrom = null;
       this.linkAnalysis = null;
+      this.markOnLink(null);
       this.linkState = 'idle';
       this.linkError = '';
       targetMarker?.remove();
@@ -551,8 +640,8 @@ const useStore = defineStore('store', {
     },
     /** Draw or update the target marker and the TX->target line. */
     drawLink() {
-      if (!map || !this.linkTarget) return;
-      const tx = this.splatParams.transmitter;
+      if (!map || !this.linkTarget || !this.linkFrom) return;
+      const from = this.linkFrom;
       const tgt = this.linkTarget;
       if (targetMarker) {
         targetMarker.setLngLat([tgt.lon, tgt.lat]);
@@ -566,19 +655,13 @@ const useStore = defineStore('store', {
         });
       }
       const a = this.linkAnalysis;
-      const color = !a
-        ? '#9aa0aa'
-        : a.marginDb >= 0 && a.fresnelClear
-          ? '#67ea94'
-          : a.marginDb >= 0
-            ? '#f5c518'
-            : '#ff5c5c';
+      const color = linkColor(a);
       const geojson = {
         type: 'Feature' as const,
         geometry: {
           type: 'LineString' as const,
           coordinates: [
-            [tx.tx_lon, tx.tx_lat],
+            [from.lon, from.lat],
             [tgt.lon, tgt.lat],
           ],
         },
@@ -793,6 +876,8 @@ const useStore = defineStore('store', {
       if (removed) {
         siteMarkers.get(removed.id)?.remove();
         siteMarkers.delete(removed.id);
+        this.hover = null;
+        if (this.linkTarget) this.clearLink();
         this.syncOverlays();
         // Identical runs share one result on the server.
         const { ultra } = removed;
@@ -990,38 +1075,29 @@ const useStore = defineStore('store', {
         }
       });
 
-      // Tap a contour band to read its signal level (vector-only). Querying
-      // the live coverage fill layers each click keeps it correct as sites
-      // are added/removed; ignored while placing a transmitter.
-      map.on('click', (e: maplibregl.MapMouseEvent) => {
-        if (!map || this.placingMode || this.measureMode || this.overlayStyle !== 'contours') return;
-        const layerIds = this.localSites
-          .map((s) => `coverage-${s.id}`)
-          .filter((id) => map!.getLayer(id));
-        if (layerIds.length === 0) return;
-        const hits = map.queryRenderedFeatures(e.point, { layers: layerIds });
-        if (hits.length === 0) return;
-        const strongest = hits.reduce((a, b) =>
-          ((b.properties?.dbm ?? -999) > (a.properties?.dbm ?? -999) ? b : a)
-        );
-        new maplibregl.Popup({ closeButton: false })
-          .setLngLat(e.lngLat)
-          .setHTML(
-            `<div class="mt-popup"><div class="mt-popup-row"><span>Signal</span>` +
-            `<span>${strongest.properties?.label ?? ''}</span></div></div>`
-          )
-          .addTo(map);
-      });
+      // The level under the mouse is shown in the legend.
       map.on('mousemove', (e: maplibregl.MapMouseEvent) => {
-        // Leave the cursor alone while placing (crosshair) or in heatmap mode.
-        if (!map || this.placingMode || this.measureMode || this.overlayStyle !== 'contours') return;
-        const layerIds = this.localSites
-          .map((s) => `coverage-${s.id}`)
-          .filter((id) => map!.getLayer(id));
-        if (layerIds.length === 0) return;
-        const over = map.queryRenderedFeatures(e.point, { layers: layerIds }).length > 0;
-        map.getCanvas().style.cursor = over ? 'pointer' : '';
+        hoverGone = false;
+        if (this.localSites.length) void this.hoverAt(e.lngLat.lat, wrapLon(e.lngLat.lng));
       });
+      map.on('mouseout', () => {
+        hoverGone = true;
+        hoverNext = undefined;
+        this.hover = null;
+      });
+      // A click draws the profile from the node to that point. It waits a
+      // moment, because a double click is a zoom.
+      map.on('click', (e: maplibregl.MapMouseEvent) => {
+        clearTimeout(mapClickTimer);
+        if (this.placingMode || this.measureMode || this.linkState === 'placing') return;
+        if ((e.originalEvent.target as Element).closest('.maplibregl-marker, .maplibregl-popup')) return;
+        const { lat, lng } = e.lngLat;
+        mapClickTimer = setTimeout(
+          () => this.setLinkTarget(Number(lat.toFixed(6)), Number(wrapLon(lng).toFixed(6))),
+          250
+        );
+      });
+      map.on('dblclick', () => clearTimeout(mapClickTimer));
 
       // The map can construct before the page has its final layout
       // (embedded webviews size the window late), leaving the GL canvas at

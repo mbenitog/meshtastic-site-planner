@@ -13,10 +13,15 @@ from pydantic import BaseModel, Field
 
 from . import jobs as store
 from .coverage import Coverage
-from .geo import to_latlon, to_xy
+from .engine import NO_SIGNAL
+from .geo import crs_for, to_latlon, to_xy
 from .network import combined_stats, compare_measurements
+from .profile import terrain_profile
 from .render import Style, render_tile, write_export
-from .surface import SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, MAX_RADIUS_KM, SurfaceMode
+from .ign import IgnError
+from .surface import (
+    MAX_RADIUS_KM, SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, SurfaceMode, resolution_for,
+)  # fmt: skip
 
 ULTRA_API_PREFIX = os.environ.get("ULTRA_API_PREFIX", "/ultra-api").rstrip("/")
 
@@ -64,6 +69,12 @@ class Measurement(Point):
 
 class MeasurementsRequest(BaseModel):
     points: list[Measurement] = Field(..., min_length=1, max_length=50_000)
+
+
+class ProfileRequest(Point):
+    to: Point
+    surface_mode: SurfaceMode = "lod_dtm_plus_buildings"
+    radius_km: float | None = Field(None, gt=0, le=MAX_RADIUS_KM)  # of the run to match in detail
 
 
 def _job(job_id: str) -> dict:
@@ -133,6 +144,36 @@ def elevation_probe(p: Point) -> dict:
         "source": names.get(int(grid.sources[row, col]), "Bare ground"),
         "nearby_structure": nearby,
     }
+
+
+@router.post("/ultra/profile")
+def profile(p: ProfileRequest) -> dict:
+    crs = crs_for(p.lat, p.lon)
+    (x0, y0), (x1, y1) = to_xy(p.lat, p.lon, crs), to_xy(p.to.lat, p.to.lon, crs)
+    distance = float(np.hypot(x1 - x0, y1 - y0))
+    if not distance <= MAX_RADIUS_KM * 1000 * 1.01:
+        raise HTTPException(400, f"The point is more than {MAX_RADIUS_KM:.0f} km away.")
+    resolution = resolution_for(p.radius_km * 1000 if p.radius_km else distance)
+    try:
+        return terrain_profile(store.surface_builder, (p.lat, p.lon), (p.to.lat, p.to.lon), p.surface_mode, resolution)
+    except IgnError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+@router.get("/ultra/signal")
+def signal_at(
+    jobs: str,
+    lat: float = Query(..., ge=-85, le=85),
+    lon: float = Query(..., ge=-180, le=180),
+) -> dict:
+    """Level (dBm) of each finished job at a point; null outside its radius."""
+    levels = {}
+    for job_id in dict.fromkeys(filter(None, jobs.split(","))):
+        cov = _coverage(job_id)
+        x, y = to_xy(np.array([lat]), np.array([lon]), cov.meta["crs"])
+        value = int(cov.sample(x, y, cov.meta["resolution_m"])[0])
+        levels[job_id] = None if value == NO_SIGNAL else value / 10
+    return {"dbm": levels}
 
 
 @router.post("/ultra/jobs")

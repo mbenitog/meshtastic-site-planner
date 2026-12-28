@@ -8,7 +8,9 @@ from fastapi.testclient import TestClient
 
 from backend.ultra.geo import to_latlon
 from backend.ultra.main import app
+from backend.ultra.profile import MAX_POINTS, terrain_profile
 from backend.ultra.render import EMPTY_TILE
+from backend.ultra.surface import SurfaceBuilder
 
 client = TestClient(app)
 LAT, LON = to_latlon(441250.0, 4476250.0)  # middle of a block, open ground
@@ -187,3 +189,34 @@ def test_results_of_older_versions_are_removed(service):
     service.jobs.clear()
     service.load_all()
     assert not service.jobs and not service.job_dir(job["job_id"]).exists()
+
+
+def test_signal_at_a_point(service):
+    job = run()
+    ask = {"jobs": job["job_id"], "lat": LAT + 0.0003, "lon": LON}
+    level = client.get("/ultra-api/ultra/signal", params=ask).json()["dbm"][job["job_id"]]
+    assert -130 < level < 0
+    assert client.get("/ultra-api/ultra/signal", params=ask | {"lat": LAT + 1}).json()["dbm"] == {job["job_id"]: None}
+    assert client.get("/ultra-api/ultra/signal", params=ask | {"jobs": "nope"}).status_code == 404
+
+
+def test_profile_crosses_the_building(service):
+    # Along the building at the north-east corner of a block, 2.5 km per block.
+    start, end = to_latlon(439000, 4474900), to_latlon(441000, 4474900)
+    body = {"lat": start[0], "lon": start[1], "to": {"lat": end[0], "lon": end[1]}}
+    p = client.post("/ultra-api/ultra/profile", json=body).json()
+    d, surface = np.array(p["distance_m"]), np.array(p["surface_m"])
+    assert d[0] == 0 and abs(d[-1] - 2000) < 1 and set(p["ground_m"]) == {100}
+    assert surface[0] == surface[-1] == 100
+    inside = d[surface == 120]
+    assert abs(inside.min() - 750) < 5 and abs(inside.max() - 1000) < 5
+    far = client.post("/ultra-api/ultra/profile", json=body | {"to": {"lat": 43.5, "lon": -8.0}})
+    assert far.status_code == 400
+
+
+def test_long_profile_keeps_narrow_obstacles(fake_ign):
+    start, end = to_latlon(430000 + 5, 4474900), to_latlon(449000, 4474900)
+    p = terrain_profile(SurfaceBuilder(fake_ign), start, end, "lod_dtm_plus_surface", 2.5)
+    assert len(p["surface_m"]) == MAX_POINTS
+    assert p["surface_m"][0] == 100  # trees cleared around the mast
+    assert {100, 110, 120} == set(p["surface_m"])

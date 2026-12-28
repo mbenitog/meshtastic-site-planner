@@ -33,6 +33,8 @@ export interface LinkSample {
   groundM: number;
   /** Ground raised by the earth-curvature bulge: what the ray must clear. */
   curvedGroundM: number;
+  /** The same for the bare ground, below any building. */
+  curvedBareM: number;
   /** Straight line-of-sight ray height at this distance, meters. */
   rayM: number;
   /** Bottom of the first Fresnel zone (rayM - first-Fresnel radius). */
@@ -96,6 +98,7 @@ export function analyzeLink(input: LinkAnalysisInput): LinkAnalysis {
       distanceKm: profile[i].distanceKm,
       groundM: profile[i].groundM,
       curvedGroundM,
+      curvedBareM: (profile[i].bareM ?? profile[i].groundM) + bulge,
       rayM,
       fresnelBottomM: rayM - fresnelR,
     });
@@ -117,4 +120,11 @@ export function analyzeLink(input: LinkAnalysisInput): LinkAnalysis {
     marginDb: rxDbm - input.rxSensitivityDbm,
     samples,
   };
+}
+
+/** Colour of a link: green clear, amber works but obstructed, red too weak. */
+export function linkColor(a: LinkAnalysis | null): string {
+  if (!a || !Number.isFinite(a.marginDb)) return '#9aa0aa';
+  if (a.marginDb < 0) return '#ff5c5c';
+  return a.fresnelClear ? '#67ea94' : '#f5c518';
 }

@@ -18,11 +18,11 @@ import numpy as np
 from .geo import PENINSULA, crs_for, to_latlon, to_xy
 from .ign import BLOCK_CELLS, NATIVE_M, IgnClient
 
-# Whatever the radius, a grid never has more cells per side than this: 3.2 GB of
+# Whatever the radius, a grid never has more cells per side than this: 7.2 GB of
 # surface, which a single 16 GB GPU holds (smaller ones load it in parts).
-MAX_CELLS = 40001
+MAX_CELLS = 60001
 # Radius (km) up to which each cell size (m) is used.
-DETAIL = ((50.0, NATIVE_M), (100.0, 5.0), (150.0, 10.0))
+DETAIL = ((50.0, NATIVE_M), (150.0, 5.0))
 MAX_RADIUS_KM = DETAIL[-1][0]
 # Site searches try hundreds of positions on a sparse grid, so they need the
 # whole surface at hand and little detail.
@@ -43,7 +43,7 @@ SurfaceMode = Literal[
     "dtm_plus_surface_2_5m",
     "dtm_only",
 ]
-_VEGETATION = {"lod_dtm_plus_surface", "dtm_plus_surface_2_5m"}
+VEGETATION_MODES = {"lod_dtm_plus_surface", "dtm_plus_surface_2_5m"}
 _STRICT = {"dtm_plus_buildings_2_5m", "dtm_plus_surface_2_5m"}
 
 # Per-cell origin codes.
@@ -113,7 +113,7 @@ class SurfaceBuilder:
         # never surveyed. No buildings is plausible, no vegetation either is not:
         # only then is the block treated as unmeasured.
         vegetation = np.zeros((0, 0), dtype=np.float32)
-        if mode in _VEGETATION or not buildings.size:
+        if mode in VEGETATION_MODES or not buildings.size:
             vegetation = self.client.block("mdsn_v025", crs, bx, by, res)
         if buildings.size or vegetation.size:
             obstacle = np.zeros(shape, dtype=np.float32)
@@ -121,7 +121,7 @@ class SurfaceBuilder:
             sources[~abroad] = SRC_BUILDINGS
             if buildings.size:
                 np.maximum(obstacle, buildings, out=obstacle)
-            if vegetation.size and mode in _VEGETATION:
+            if vegetation.size and mode in VEGETATION_MODES:
                 sources[vegetation > obstacle] = SRC_VEGETATION
                 canopy = np.maximum(vegetation - obstacle, 0.0)
                 np.maximum(obstacle, vegetation, out=obstacle)
@@ -164,7 +164,7 @@ class SurfaceBuilder:
         sources = np.zeros(shape, dtype=np.uint8) if full else None
         terrain = np.zeros(shape, dtype=np.float32) if full else None
         canopy = None
-        if mode in _VEGETATION:
+        if mode in VEGETATION_MODES:
             canopy = np.zeros(shape, dtype=np.uint8) if full else allocate(shape, "u1")
         counts = np.zeros(5, dtype=np.int64)
         n = BLOCK_CELLS

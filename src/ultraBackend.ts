@@ -2,6 +2,7 @@
  * the server renders for each zoom level; the browser itself only downloads a
  * small lat/lon preview grid, which feeds contours and exports. */
 
+import type { LinkProfilePoint } from './engine/core.ts';
 import type { CoverageProgress, CoverageResult } from './engine/CoverageEngine';
 import { CLIMATE_CODES, POLARIZATION_CODES } from './engine/params';
 import type { CoverageStats } from './coverageStats';
@@ -39,7 +40,7 @@ export const RANGES = [
   { km: 30, cellM: 2.5 },
   { km: 50, cellM: 2.5 },
   { km: 100, cellM: 5 },
-  { km: 150, cellM: 10 },
+  { km: 150, cellM: 5 },
 ];
 
 /** Size in metres of the squares a run with these settings will have. */
@@ -256,6 +257,39 @@ export async function findBestSites(
   };
   const job = await runJob(ultraBaseUrl(params), '/ultra/best-site', body, opts);
   return job.result?.sites ?? [];
+}
+
+/** Level of each site at a point, dBm; null outside its radius. */
+export async function fetchUltraSignal(
+  sites: UltraSite[],
+  lat: number,
+  lon: number,
+  signal?: AbortSignal
+): Promise<Record<string, number | null>> {
+  const query = new URLSearchParams({ jobs: sites.map((s) => s.jobId).join(','), lat: String(lat), lon: String(lon) });
+  return (await getJson<{ dbm: Record<string, number | null> }>(`${sites[0].baseUrl}/ultra/signal?${query}`, signal)).dbm;
+}
+
+/** Measured heights from the transmitter to a point. ``radiusKm`` is the range
+ * of the run whose detail the profile should have. */
+export async function fetchUltraProfile(
+  params: SplatParams,
+  to: { lat: number; lon: number },
+  radiusKm?: number,
+  signal?: AbortSignal
+): Promise<LinkProfilePoint[]> {
+  const p = await postJson<{ distance_m: number[]; surface_m: number[]; ground_m: number[] }>(
+    `${ultraBaseUrl(params)}/ultra/profile`,
+    {
+      lat: params.transmitter.tx_lat,
+      lon: params.transmitter.tx_lon,
+      to,
+      surface_mode: params.simulation.ultra_surface_mode,
+      radius_km: radiusKm,
+    },
+    signal
+  );
+  return p.distance_m.map((d, i) => ({ distanceKm: d / 1000, groundM: p.surface_m[i], bareM: p.ground_m[i] }));
 }
 
 /** Free the server's disk space. Best effort: old results also expire there. */

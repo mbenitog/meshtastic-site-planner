@@ -112,7 +112,7 @@ def test_vegetation_leaves_a_clearing_at_the_mast(fake_ign):
 
 
 def test_detail_follows_the_radius():
-    assert [resolution_for(km * 1000) for km in (0.05, 30, 50, 50.1, 100, 150)] == [2.5, 2.5, 2.5, 5, 5, 10]
+    assert [resolution_for(km * 1000) for km in (0.05, 30, 50, 50.1, 100, 150)] == [2.5, 2.5, 2.5, 5, 5, 5]
     assert all(2 * km * 1000 / resolution_for(km * 1000) + 1 <= MAX_CELLS for km in range(1, 151))
     # Searches add up to 15 km around the radius.
     assert all(2 * km * 1000 / resolution_for(km * 1000, search=True) + 1 <= 24001 for km in range(1, 166))

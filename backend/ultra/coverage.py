@@ -11,6 +11,7 @@ import json
 import math
 import shutil
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -143,12 +144,16 @@ def compute_coverage(
         prefix = out / f"tile_{tile.name}"
         raw = prefix.with_name(prefix.name + ".signal_i16le.bin")
         errors = worker.run(tile, prefix)
+        storing.append(pool.submit(finish, tile, raw, errors))
+
+    def finish(tile: Tile, raw: Path, errors: list[int]) -> None:
         data = np.fromfile(raw, dtype="<i2").reshape(tile.height, tile.width)
         raw.unlink()
         if canopy is not None:
             attenuate_canopy(data, canopy[tile.y0 : tile.y0 + tile.height, tile.x0 : tile.x0 + tile.width])
         store(tile, data, errors)
 
+    storing: list[Future] = []
     pending = []
     for t in tiles:
         if (marks / f"{t.name}.json").exists():
@@ -157,7 +162,11 @@ def compute_coverage(
             store(t, np.full((t.height, t.width), NO_SIGNAL, dtype="<i2"), [0] * 6)
         else:
             pending.append(t)
-    run_work(engine, runner_args(artifact, request), pending, handle, cancel)
+    # The device goes on with the next tile while the last ones are stored.
+    with ThreadPoolExecutor(4) as pool:
+        run_work(engine, runner_args(artifact, request), pending, handle, cancel)
+    for f in storing:
+        f.result()
 
     parts = [json.loads(p.read_text()) for p in marks.glob("*.json")]
     chunks = [c for p in parts for c in p["chunks"]]

@@ -100,7 +100,9 @@ class SurfaceBuilder:
             rows, cols = np.nonzero(unknown)
             size = BLOCK_CELLS * res
             lat, lon = to_latlon(bx * size + (cols + 0.5) * res, (by + 1) * size - (rows + 0.5) * res, crs)
-            ground[rows, cols] = self.client.world_heights(lat, lon)
+            world = self.client.world_heights(lat, lon)
+            # The IGN rounds to metres: low ground by the sea is also zero.
+            ground[rows, cols] = np.where(world > 5, world, 0)
             sources[rows, cols] = np.where(ground[rows, cols] > 0, SRC_WORLD, SRC_DTM)
         abroad = sources == SRC_WORLD
         if mode == "dtm_only":

@@ -20,7 +20,7 @@ import gzip
 import logging
 import math
 import os
-import re
+import struct
 import threading
 import time
 import zlib
@@ -56,39 +56,41 @@ class IgnError(RuntimeError):
     pass
 
 
-def parse_arcgrid(text: str, cells: int) -> np.ndarray:
-    """Parse a WCS ArcGrid answer (optionally multipart) into a square array,
-    row 0 = north."""
-    m = re.search(r"^ncols\s", text, re.MULTILINE | re.IGNORECASE)
-    if not m:
-        raise ValueError(f"not an ArcGrid: {text[:200]!r}")
-    header: dict[str, float] = {}
-    pos = m.start()
-    while True:
-        nl = text.find("\n", pos)
-        if nl == -1:
-            break
-        parts = text[pos:nl].split()
-        if len(parts) != 2 or not parts[0][0].isalpha():
-            break
-        header[parts[0].lower()] = float(parts[1])
-        pos = nl + 1
-    if (header.get("ncols"), header.get("nrows")) != (cells, cells):
-        raise ValueError(f"expected a {cells}x{cells} grid, got header {header}")
-    end = text.find("\n--", pos)
-    arr = np.array(text[pos : end if end != -1 else None].split(), dtype=np.float32)
+def parse_tiff(data: bytes, cells: int) -> np.ndarray:
+    """Read the plain TIFF the WCS returns (one uncompressed int16 band, whole
+    metres) as a square float32 array, row 0 = north. The service also offers
+    text with decimals, but takes about five times longer to produce it."""
+    if data[:4] != b"II*\0":
+        raise ValueError(f"not a TIFF: {data[:200]!r}")
+    try:
+        (at,) = struct.unpack_from("<I", data, 4)
+        (count,) = struct.unpack_from("<H", data, at)
+        tags = {}
+        for i in range(count):
+            tag, kind, n, value = struct.unpack_from("<HHII", data, at + 2 + 12 * i)
+            tags[tag] = (n, value & 0xFFFF if kind == 3 and n == 1 else value)
+        layout = [tags[t][1] for t in (256, 257, 258, 259, 277, 339)]
+        if layout != [cells, cells, 16, 1, 1, 2]:
+            raise ValueError(f"expected {cells}x{cells} plain int16, got {layout}")
+
+        def numbers(tag: int) -> list[int]:
+            n, value = tags[tag]
+            return [value] if n == 1 else np.frombuffer(data, "<u4", n, value).tolist()
+
+        strips = zip(numbers(273), numbers(279))
+        arr = np.frombuffer(b"".join(data[o : o + size] for o, size in strips), "<i2")
+    except (struct.error, KeyError) as exc:
+        raise ValueError(f"damaged TIFF: {exc!r}") from exc
     if arr.size != cells * cells:
         raise ValueError(f"expected {cells * cells} values, got {arr.size}")
-    if "nodata_value" in header:
-        arr[arr == np.float32(header["nodata_value"])] = 0.0
-    arr[~(arr > -1000.0)] = 0.0  # undeclared fill values and NaN
-    return arr.reshape(cells, cells)
+    # Fill values are far below any real height.
+    return np.where(arr > -1000, arr, 0).astype(np.float32).reshape(cells, cells)
 
 
 class IgnClient:
     def __init__(self, cache_dir: str | Path = ".cache/ign-blocks") -> None:
         self.cache_dir = Path(cache_dir)
-        self.concurrency = int(os.environ.get("IGN_DOWNLOAD_CONCURRENCY", "16"))
+        self.concurrency = int(os.environ.get("IGN_DOWNLOAD_CONCURRENCY", "32"))
         self._http: httpx.Client | None = None
         self._lock = threading.Lock()
         self._world: dict[tuple[int, int], np.ndarray | None] = {}
@@ -141,9 +143,9 @@ class IgnClient:
             f"{base}?service=WCS&version=2.0.1&request=GetCoverage&coverageId={coverage}"
             f"&subset=x({x0},{x0 + size})&subset=y({y0},{y0 + size})"
             f"&subsettingcrs={EPSG_URI}{epsg}&outputcrs={EPSG_URI}{epsg}"
-            f"&scalesize=x({n}),y({n})&format=application/asc"
+            f"&scalesize=x({n}),y({n})&format=image/tiff"
         )
-        arr = self._fetch(url, f"IGN {layer} block {bx},{by}", lambda r: parse_arcgrid(r.text, n))
+        arr = self._fetch(url, f"IGN {layer} block {bx},{by}", lambda r: parse_tiff(r.content, n))
         return np.zeros((0, 0), dtype=np.float32) if arr is None else arr
 
     def _fetch(self, url: str, what: str, parse):

@@ -540,43 +540,46 @@ static void lrprop(real_t d, private prop_type* prop, private propa_type* propa,
 /* z1sq1 / qtile over the private, resampled d1thx profile                 */
 /* ----------------------------------------------------------------------- */
 
+/* From here to avar everything is float in both builds: heights are whole
+ * metres and the statistics are empirical curves, so FP64 changes no result
+ * (checked cell by cell) and costs a third of the time. */
 #define D1THX_LEN 256   /* n = 10*ka-5, ka in [4,25] -> n in [35,245]; +2 */
 
-static void z1sq1(private real_t* z, real_t x1, real_t x2,
-                  private real_t* z0, private real_t* zn)
+static void z1sq1(private float* z, float x1, float x2,
+                  private float* z0, private float* zn)
 {
-    real_t xn, xa, xb, x, a, b;
+    float xn, xa, xb, x, a, b;
     int n, ja, jb;
     xn = z[0];
-    xa = (int)FDIM(x1 / z[1], (real_t)0.0);
+    xa = (int)FDIM(x1 / z[1], 0.0f);
     xb = xn - (int)FDIM(xn, x2 / z[1]);
     if (xb <= xa) {
-        xa = FDIM(xa, (real_t)1.0);
-        xb = xn - FDIM(xn, xb + (real_t)1.0);
+        xa = FDIM(xa, 1.0f);
+        xb = xn - FDIM(xn, xb + 1.0f);
     }
     ja = (int)xa;
     jb = (int)xb;
     n = jb - ja;
     xa = xb - xa;
-    x = (real_t)-0.5 * xa;
+    x = -0.5f * xa;
     xb += x;
-    a = (real_t)0.5 * (z[ja+2] + z[jb+2]);
-    b = (real_t)0.5 * (z[ja+2] - z[jb+2]) * x;
+    a = 0.5f * (z[ja+2] + z[jb+2]);
+    b = 0.5f * (z[ja+2] - z[jb+2]) * x;
     for (int i = 2; i <= n; ++i) {
         ++ja;
-        x += (real_t)1.0;
+        x += 1.0f;
         a += z[ja+2];
         b += z[ja+2] * x;
     }
     a /= xa;
-    b = b * (real_t)12.0 / ((xa*xa + (real_t)2.0) * xa);
+    b = b * 12.0f / ((xa*xa + 2.0f) * xa);
     *z0 = a - b * xb;
     *zn = a + b * (xn - xb);
 }
 
-static real_t qtile(int nn, private real_t* a, int ir)
+static float qtile(int nn, private float* a, int ir)
 {
-    real_t q = (real_t)0.0, r;
+    float q = 0.0f, r;
     int m, n, i, j, j1 = 0, i0 = 0, k;
     int done = 0;
     int goto10 = 1;
@@ -621,48 +624,48 @@ static real_t qtile(int nn, private real_t* a, int ir)
 /* avar (single call per point_to_point_ITM; statics -> locals)            */
 /* ----------------------------------------------------------------------- */
 
-static real_t avar(real_t zzt, real_t zzl, real_t zzc,
+static float avar(float zzt, float zzl, float zzc,
                    private prop_type* prop, private propv_type* propv)
 {
     /* formerly `static` -> locals (only called once per ITM call, lvar=5) */
     int kdv = 0;
     int ws = 0, w1 = 0;
-    real_t dexa=(real_t)0.0, de=(real_t)0.0, vmd=(real_t)0.0, vs0=(real_t)0.0;
-    real_t sgl=(real_t)0.0, sgtm=(real_t)0.0, sgtp=(real_t)0.0, sgtd=(real_t)0.0, tgtd=(real_t)0.0;
-    real_t gm=(real_t)0.0, gp=(real_t)0.0;
-    real_t cv1=(real_t)0.0, cv2=(real_t)0.0, yv1=(real_t)0.0, yv2=(real_t)0.0, yv3=(real_t)0.0;
-    real_t csm1=(real_t)0.0, csm2=(real_t)0.0, ysm1=(real_t)0.0, ysm2=(real_t)0.0, ysm3=(real_t)0.0;
-    real_t csp1=(real_t)0.0, csp2=(real_t)0.0, ysp1=(real_t)0.0, ysp2=(real_t)0.0, ysp3=(real_t)0.0;
-    real_t csd1=(real_t)0.0, zd=(real_t)0.0;
-    real_t cfm1=(real_t)0.0, cfm2=(real_t)0.0, cfm3=(real_t)0.0;
-    real_t cfp1=(real_t)0.0, cfp2=(real_t)0.0, cfp3=(real_t)0.0;
+    float dexa=0.0f, de=0.0f, vmd=0.0f, vs0=0.0f;
+    float sgl=0.0f, sgtm=0.0f, sgtp=0.0f, sgtd=0.0f, tgtd=0.0f;
+    float gm=0.0f, gp=0.0f;
+    float cv1=0.0f, cv2=0.0f, yv1=0.0f, yv2=0.0f, yv3=0.0f;
+    float csm1=0.0f, csm2=0.0f, ysm1=0.0f, ysm2=0.0f, ysm3=0.0f;
+    float csp1=0.0f, csp2=0.0f, ysp1=0.0f, ysp2=0.0f, ysp3=0.0f;
+    float csd1=0.0f, zd=0.0f;
+    float cfm1=0.0f, cfm2=0.0f, cfm3=0.0f;
+    float cfp1=0.0f, cfp2=0.0f, cfp3=0.0f;
 
-    real_t bv1[7]={(real_t)-9.67,(real_t)-0.62,(real_t)1.26,(real_t)-9.21,(real_t)-0.62,(real_t)-0.39,(real_t)3.15};
-    real_t bv2[7]={(real_t)12.7,(real_t)9.19,(real_t)15.5,(real_t)9.05,(real_t)9.19,(real_t)2.86,(real_t)857.9};
-    real_t xv1[7]={(real_t)144.9e3,(real_t)228.9e3,(real_t)262.6e3,(real_t)84.1e3,(real_t)228.9e3,(real_t)141.7e3,(real_t)2222.e3};
-    real_t xv2[7]={(real_t)190.3e3,(real_t)205.2e3,(real_t)185.2e3,(real_t)101.1e3,(real_t)205.2e3,(real_t)315.9e3,(real_t)164.8e3};
-    real_t xv3[7]={(real_t)133.8e3,(real_t)143.6e3,(real_t)99.8e3,(real_t)98.6e3,(real_t)143.6e3,(real_t)167.4e3,(real_t)116.3e3};
-    real_t bsm1[7]={(real_t)2.13,(real_t)2.66,(real_t)6.11,(real_t)1.98,(real_t)2.68,(real_t)6.86,(real_t)8.51};
-    real_t bsm2[7]={(real_t)159.5,(real_t)7.67,(real_t)6.65,(real_t)13.11,(real_t)7.16,(real_t)10.38,(real_t)169.8};
-    real_t xsm1[7]={(real_t)762.2e3,(real_t)100.4e3,(real_t)138.2e3,(real_t)139.1e3,(real_t)93.7e3,(real_t)187.8e3,(real_t)609.8e3};
-    real_t xsm2[7]={(real_t)123.6e3,(real_t)172.5e3,(real_t)242.2e3,(real_t)132.7e3,(real_t)186.8e3,(real_t)169.6e3,(real_t)119.9e3};
-    real_t xsm3[7]={(real_t)94.5e3,(real_t)136.4e3,(real_t)178.6e3,(real_t)193.5e3,(real_t)133.5e3,(real_t)108.9e3,(real_t)106.6e3};
-    real_t bsp1[7]={(real_t)2.11,(real_t)6.87,(real_t)10.08,(real_t)3.68,(real_t)4.75,(real_t)8.58,(real_t)8.43};
-    real_t bsp2[7]={(real_t)102.3,(real_t)15.53,(real_t)9.60,(real_t)159.3,(real_t)8.12,(real_t)13.97,(real_t)8.19};
-    real_t xsp1[7]={(real_t)636.9e3,(real_t)138.7e3,(real_t)165.3e3,(real_t)464.4e3,(real_t)93.2e3,(real_t)216.0e3,(real_t)136.2e3};
-    real_t xsp2[7]={(real_t)134.8e3,(real_t)143.7e3,(real_t)225.7e3,(real_t)93.1e3,(real_t)135.9e3,(real_t)152.0e3,(real_t)188.5e3};
-    real_t xsp3[7]={(real_t)95.6e3,(real_t)98.6e3,(real_t)129.7e3,(real_t)94.2e3,(real_t)113.4e3,(real_t)122.7e3,(real_t)122.9e3};
-    real_t bsd1[7]={(real_t)1.224,(real_t)0.801,(real_t)1.380,(real_t)1.000,(real_t)1.224,(real_t)1.518,(real_t)1.518};
-    real_t bzd1[7]={(real_t)1.282,(real_t)2.161,(real_t)1.282,(real_t)20.,(real_t)1.282,(real_t)1.282,(real_t)1.282};
-    real_t bfm1[7]={(real_t)1.0,(real_t)1.0,(real_t)1.0,(real_t)1.0,(real_t)0.92,(real_t)1.0,(real_t)1.0};
-    real_t bfm2[7]={(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.25,(real_t)0.0,(real_t)0.0};
-    real_t bfm3[7]={(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)1.77,(real_t)0.0,(real_t)0.0};
-    real_t bfp1[7]={(real_t)1.0,(real_t)0.93,(real_t)1.0,(real_t)0.93,(real_t)0.93,(real_t)1.0,(real_t)1.0};
-    real_t bfp2[7]={(real_t)0.0,(real_t)0.31,(real_t)0.0,(real_t)0.19,(real_t)0.31,(real_t)0.0,(real_t)0.0};
-    real_t bfp3[7]={(real_t)0.0,(real_t)2.00,(real_t)0.0,(real_t)1.79,(real_t)2.00,(real_t)0.0,(real_t)0.0};
+    float bv1[7]={-9.67f,-0.62f,1.26f,-9.21f,-0.62f,-0.39f,3.15f};
+    float bv2[7]={12.7f,9.19f,15.5f,9.05f,9.19f,2.86f,857.9f};
+    float xv1[7]={144.9e3f,228.9e3f,262.6e3f,84.1e3f,228.9e3f,141.7e3f,2222.e3f};
+    float xv2[7]={190.3e3f,205.2e3f,185.2e3f,101.1e3f,205.2e3f,315.9e3f,164.8e3f};
+    float xv3[7]={133.8e3f,143.6e3f,99.8e3f,98.6e3f,143.6e3f,167.4e3f,116.3e3f};
+    float bsm1[7]={2.13f,2.66f,6.11f,1.98f,2.68f,6.86f,8.51f};
+    float bsm2[7]={159.5f,7.67f,6.65f,13.11f,7.16f,10.38f,169.8f};
+    float xsm1[7]={762.2e3f,100.4e3f,138.2e3f,139.1e3f,93.7e3f,187.8e3f,609.8e3f};
+    float xsm2[7]={123.6e3f,172.5e3f,242.2e3f,132.7e3f,186.8e3f,169.6e3f,119.9e3f};
+    float xsm3[7]={94.5e3f,136.4e3f,178.6e3f,193.5e3f,133.5e3f,108.9e3f,106.6e3f};
+    float bsp1[7]={2.11f,6.87f,10.08f,3.68f,4.75f,8.58f,8.43f};
+    float bsp2[7]={102.3f,15.53f,9.60f,159.3f,8.12f,13.97f,8.19f};
+    float xsp1[7]={636.9e3f,138.7e3f,165.3e3f,464.4e3f,93.2e3f,216.0e3f,136.2e3f};
+    float xsp2[7]={134.8e3f,143.7e3f,225.7e3f,93.1e3f,135.9e3f,152.0e3f,188.5e3f};
+    float xsp3[7]={95.6e3f,98.6e3f,129.7e3f,94.2e3f,113.4e3f,122.7e3f,122.9e3f};
+    float bsd1[7]={1.224f,0.801f,1.380f,1.000f,1.224f,1.518f,1.518f};
+    float bzd1[7]={1.282f,2.161f,1.282f,20.f,1.282f,1.282f,1.282f};
+    float bfm1[7]={1.0f,1.0f,1.0f,1.0f,0.92f,1.0f,1.0f};
+    float bfm2[7]={0.0f,0.0f,0.0f,0.0f,0.25f,0.0f,0.0f};
+    float bfm3[7]={0.0f,0.0f,0.0f,0.0f,1.77f,0.0f,0.0f};
+    float bfp1[7]={1.0f,0.93f,1.0f,0.93f,0.93f,1.0f,1.0f};
+    float bfp2[7]={0.0f,0.31f,0.0f,0.19f,0.31f,0.0f,0.0f};
+    float bfp3[7]={0.0f,2.00f,0.0f,1.79f,2.00f,0.0f,0.0f};
 
-    real_t rt=(real_t)7.8, rl=(real_t)24.0, avarv, q, vs, zt, zl, zc;
-    real_t sgt, yr, temp1, temp2;
+    float rt=7.8f, rl=24.0f, avarv, q, vs, zt, zl, zc;
+    float sgt, yr, temp1, temp2;
     int temp_klim = propv->klim - 1;
 
     if (propv->lvar > 0) {
@@ -690,16 +693,16 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
             if (w1) kdv -= 10;
             if (kdv < 0 || kdv > 3) { kdv = 0; prop->kwx = imax(prop->kwx, 2); }
             case 3:
-            q = log((real_t)0.133 * prop->wn);
-            gm = cfm1 + cfm2 / ((cfm3*q*cfm3*q) + (real_t)1.0);
-            gp = cfp1 + cfp2 / ((cfp3*q*cfp3*q) + (real_t)1.0);
+            q = log(0.133f * prop->wn);
+            gm = cfm1 + cfm2 / ((cfm3*q*cfm3*q) + 1.0f);
+            gp = cfp1 + cfp2 / ((cfp3*q*cfp3*q) + 1.0f);
             case 2:
-            dexa = sqrt((real_t)18e6 * prop->he[0]) + sqrt((real_t)18e6 * prop->he[1]) + pow(((real_t)575.7e12 / prop->wn), THIRD);
+            dexa = sqrt((float)18e6 * prop->he[0]) + sqrt((float)18e6 * prop->he[1]) + pow((575.7e12f / prop->wn), THIRD);
             case 1:
             if (prop->dist < dexa)
-                de = (real_t)130e3 * prop->dist / dexa;
+                de = (float)130e3 * prop->dist / dexa;
             else
-                de = (real_t)130e3 + prop->dist - dexa;
+                de = (float)130e3 + prop->dist - dexa;
         }
         vmd = curve(cv1, cv2, yv1, yv2, yv3, de);
         sgtm = curve(csm1, csm2, ysm1, ysm2, ysm3, de) * gm;
@@ -707,15 +710,15 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         sgtd = sgtp * csd1;
         tgtd = (sgtp - sgtd) * zd;
         if (w1) {
-            sgl = (real_t)0.0;
+            sgl = 0.0f;
         } else {
-            q = ((real_t)1.0 - (real_t)0.8 * exp(-prop->dist / (real_t)50e3)) * prop->dh * prop->wn;
-            sgl = (real_t)10.0 * q / (q + (real_t)13.0);
+            q = (1.0f - 0.8f * exp(-prop->dist / (float)50e3)) * prop->dh * prop->wn;
+            sgl = 10.0f * q / (q + 13.0f);
         }
         if (ws) {
-            vs0 = (real_t)0.0;
+            vs0 = 0.0f;
         } else {
-            temp1 = ((real_t)5.0 + (real_t)3.0 * exp(-de / (real_t)100e3));
+            temp1 = (5.0f + 3.0f * exp(-de / (float)100e3));
             vs0 = temp1 * temp1;
         }
         propv->lvar = 0;
@@ -727,9 +730,9 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         case 1: zl = zc; break;
         case 2: zl = zt; break;
     }
-    if (fabs(zt) > (real_t)3.1 || fabs(zl) > (real_t)3.1 || fabs(zc) > (real_t)3.1)
+    if (fabs(zt) > 3.1f || fabs(zl) > 3.1f || fabs(zc) > 3.1f)
         prop->kwx = imax(prop->kwx, 1);
-    if (zt < (real_t)0.0)
+    if (zt < 0.0f)
         sgt = sgtm;
     else if (zt <= zd)
         sgt = sgtp;
@@ -739,7 +742,7 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
     temp2 = sgl * zl;
     vs = vs0 + (temp1*temp1) / (rt + zc*zc) + (temp2*temp2) / (rl + zc*zc);
     if (kdv == 0) {
-        yr = (real_t)0.0;
+        yr = 0.0f;
         propv->sgc = sqrt(sgt*sgt + sgl*sgl + vs);
     } else if (kdv == 1) {
         yr = sgt * zt;
@@ -752,8 +755,8 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         propv->sgc = sqrt(vs);
     }
     avarv = prop->aref - vmd - yr - propv->sgc * zc;
-    if (avarv < (real_t)0.0)
-        avarv = avarv * ((real_t)29.0 - avarv) / ((real_t)29.0 - (real_t)10.0 * avarv);
+    if (avarv < 0.0f)
+        avarv = avarv * (29.0f - avarv) / (29.0f - 10.0f * avarv);
     return avarv;
 }
 
@@ -900,9 +903,9 @@ static void ray_z1sq1(private const ray_t* r, real_t x1, real_t x2,
 
 static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
 {
-    real_t s[D1THX_LEN];
+    float s[D1THX_LEN];
     int np = r->np, ka, kb, n, k, j;
-    real_t sn, za, zb, v;
+    float sn, za, zb, v;
     real_t xa = x1 / r->xi, xb = x2 / r->xi;
     if (xb - xa < (real_t)2.0) return (real_t)0.0;
     ka = imin(imax(4, (int)((real_t)0.1 * (xb - xa + (real_t)8.0))), 25);
@@ -910,7 +913,7 @@ static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
     kb = n - ka + 1;
     sn = n - 1;
     s[0] = sn;
-    s[1] = (real_t)1.0;
+    s[1] = 1.0f;
     xb = (xb - xa) / sn;
     k = (int)(xa + (real_t)1.0);
     xa -= (real_t)k;
@@ -921,15 +924,14 @@ static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
             k += adv;
         }
         int z1 = ray_z(r, k), z0 = ray_z(r, k - 1);
-        s[j+2] = (real_t)z1 + (real_t)(z1 - z0) * xa;
+        s[j+2] = (float)z1 + (float)(z1 - z0) * (float)xa;
         xa += xb;
     }
-    z1sq1(s, (real_t)0.0, sn, &za, &zb);
-    xa = za;
-    xb = (zb - za) / sn;
-    for (j = 0; j < n; j++) { s[j+2] -= xa; xa += xb; }
+    z1sq1(s, 0.0f, sn, &za, &zb);
+    zb = (zb - za) / sn;
+    for (j = 0; j < n; j++) s[j+2] -= za + zb * (float)j;
     v = qtile(n-1, s+2, ka-1) - qtile(n-1, s+2, kb-1);
-    return v / ((real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3));
+    return (real_t)v / ((real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3));
 }
 
 static void ray_qlrpfl(private const ray_t* r, private prop_type* prop,

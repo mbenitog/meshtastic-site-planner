@@ -8,7 +8,7 @@ Este documento detalla todas las variables de entorno configurables en el proyec
 
 | Variable | Por defecto | Descripción |
 | :--- | :--- | :--- |
-| `IGN_DOWNLOAD_CONCURRENCY` | `16` | Descargas simultáneas al IGN. |
+| `IGN_DOWNLOAD_CONCURRENCY` | `32` | Descargas simultáneas al IGN. |
 | `ULTRA_JOB_DIR` | `.cache/ultra-jobs` | Carpeta de resultados. Uno grande ocupa unos cientos de MB, y durante el cálculo hasta 8 GB más. |
 | `ULTRA_KEEP_GB` | `15` | Espacio máximo para resultados. Al superarlo se borran los más antiguos. |
 

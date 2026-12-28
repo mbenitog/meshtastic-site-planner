@@ -1,4 +1,5 @@
 import gzip
+import struct
 
 import httpx
 import numpy as np
@@ -6,7 +7,7 @@ import pytest
 
 from backend.ultra import ign
 from backend.ultra.geo import to_latlon, to_xy
-from backend.ultra.ign import IgnClient, IgnError, parse_arcgrid
+from backend.ultra.ign import IgnClient, IgnError, parse_tiff
 from backend.ultra.surface import (
     MAX_CELLS, SRC_BUILDINGS, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, SurfaceBuilder, resolution_for,
 )  # fmt: skip
@@ -17,25 +18,30 @@ from .conftest import FakeIgn
 CORNER = to_latlon(440000.0, 4475000.0)
 
 
-def grid_text(n, body=None, extra=""):
-    rows = body or "\n".join(" ".join(str(r * n + c) for c in range(n)) for r in range(n))
-    return f"--wcs\nContent-Type: x\n\nncols {n}\nnrows {n}\nxllcorner 0\nyllcorner 0\ncellsize 2.5\n{extra}{rows}\n--wcs--\n"
+def tiff(a, bits=16):
+    """A TIFF like the ones the WCS returns: strips of a few rows."""
+    a = np.asarray(a, dtype="<i2")
+    rows = [r.tobytes() for r in a]
+    n = len(rows)
+    ends = 8 + 8 * n
+    offsets = np.array([ends + i * len(rows[0]) for i in range(n)], "<u4")
+    sizes = np.array([len(r) for r in rows], "<u4")
+    pixels = b"".join(rows)
+    tags = [(256, 3, 1, a.shape[1]), (257, 3, 1, n), (258, 3, 1, bits), (259, 3, 1, 1), (273, 4, n, 8),
+            (277, 3, 1, 1), (279, 4, n, 8 + 4 * n), (339, 3, 1, 2)]  # fmt: skip
+    ifd = struct.pack("<H", len(tags)) + b"".join(struct.pack("<HHII", *t) for t in tags)
+    return b"II*\0" + struct.pack("<I", ends + len(pixels)) + offsets.tobytes() + sizes.tobytes() + pixels + ifd
 
 
-def test_parse_arcgrid():
-    a = parse_arcgrid(grid_text(3), 3)
-    assert a.tolist() == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
-    nodata = parse_arcgrid(grid_text(2, "1 -9999\n3 4", "NODATA_value -9999\n"), 2)
-    assert nodata.tolist() == [[1, 0], [3, 4]]
+def test_parse_tiff():
+    assert parse_tiff(tiff([[0, 1, 2], [3, -4, 5], [6, 7, -9999]]), 3).tolist() == [[0, 1, 2], [3, -4, 5], [6, 7, 0]]
 
 
-def test_parse_arcgrid_rejects_what_it_did_not_ask_for():
-    with pytest.raises(ValueError):
-        parse_arcgrid(grid_text(3), 4)
-    with pytest.raises(ValueError):
-        parse_arcgrid(grid_text(2, "1 2\n3"), 2)
-    with pytest.raises(ValueError):
-        parse_arcgrid("<ServiceException/>", 2)
+def test_parse_tiff_rejects_what_it_did_not_ask_for():
+    good = tiff(np.ones((4, 4)))
+    for bad, cells in ((good, 3), (tiff(np.ones((4, 4)), bits=32), 4), (good[:60], 4), (b"<ServiceException/>", 4)):
+        with pytest.raises(ValueError):
+            parse_tiff(bad, cells)
 
 
 def _client(tmp_path, monkeypatch, handler):
@@ -53,10 +59,10 @@ def test_failed_download_is_an_error_not_missing_data(tmp_path, monkeypatch):
 
 
 def test_download_retries_and_caches(tmp_path, monkeypatch):
-    answers = [httpx.Response(500), httpx.Response(200, text=grid_text(500, " ".join(["7.2"] * 250000)))]
+    answers = [httpx.Response(500), httpx.Response(200, content=tiff(np.full((500, 500), 7)))]
     client = _client(tmp_path, monkeypatch, lambda r: answers.pop(0))
-    assert np.allclose(client.block("mds05", "EPSG:25830", 1, 1), 7.2)
-    assert np.allclose(client.block("mds05", "EPSG:25830", 1, 1), 7.2)  # from disk
+    assert np.allclose(client.block("mds05", "EPSG:25830", 1, 1), 7)
+    assert np.allclose(client.block("mds05", "EPSG:25830", 1, 1), 7)  # from disk
     assert not answers
 
 

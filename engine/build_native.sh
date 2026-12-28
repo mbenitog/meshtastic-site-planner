@@ -16,10 +16,12 @@ fi
   -o engine/build/ultra_cli \
   engine/native/ultra_main.cpp engine/native/itwom_threadsafe.cpp
 echo "built engine/build/ultra_cli"
-if echo '#include <CL/cl.h>' | "$CXX" -E -x c++ - >/dev/null 2>&1; then
+OPENCL="-lOpenCL"; HEADER="CL/cl.h"
+if [[ "$(uname -s)" == "Darwin" ]]; then OPENCL="-framework OpenCL"; HEADER="OpenCL/opencl.h"; fi
+if echo "#include <$HEADER>" | "$CXX" -E -x c++ - >/dev/null 2>&1; then
   "$CXX" -O2 -std=gnu++11 -w \
     -o engine/build/ultra_cli_opencl \
-    engine/opencl/ultra_cli_opencl.cpp -lOpenCL
+    engine/opencl/ultra_cli_opencl.cpp $OPENCL
   echo "built engine/build/ultra_cli_opencl"
 else
   echo "skipped engine/build/ultra_cli_opencl: OpenCL headers not found (ocl-icd-opencl-dev)"

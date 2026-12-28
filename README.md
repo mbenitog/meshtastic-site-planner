@@ -93,7 +93,8 @@ One-time setup: in the repo's **Settings → Pages**, set **Source** to **GitHub
 
 To serve it at `site.meshtastic.org`: add a `public/CNAME` file containing `site.meshtastic.org`, then point that DNS record (CNAME → `meshtastic.github.io`) when you're ready to cut over. Until then it's reachable at the default project URL.
 
-Alternatively, `docker compose up --build` builds the same `dist/` into an nginx container (the previous self-hosted setup).
+Alternatively, `docker build -t meshtastic-site-planner .` builds the same `dist/` into an nginx container.
+
 
 ### The coverage engine
 

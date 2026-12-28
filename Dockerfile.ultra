@@ -3,7 +3,7 @@
 #
 # Two compute backends are built:
 #   - ultra_cli        : CPU (multi-threaded, itwom3.0.cpp)
-#   - ultra_cli_opencl : GPU (OpenCL, per-cell ITM, FP64/FP32)
+#   - ultra_cli_opencl : GPU (OpenCL, every GPU in parallel, FP64)
 #
 # Engine selection at runtime:
 #   - ULTRA_ENGINE=auto (default): probes OpenCL platforms/devices; if active
@@ -18,7 +18,7 @@ RUN apt-get update \
      ocl-icd-opencl-dev \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY engine/native/ultra_main.cpp engine/native/ultra_main.cpp
+COPY engine/native engine/native
 COPY engine/opencl/ultra_cli_opencl.cpp engine/opencl/ultra_cli_opencl.cpp
 COPY engine/opencl/itm_kernel.cl engine/opencl/itm_kernel.cl
 COPY splat/itwom3.0.cpp splat/itwom3.0.cpp
@@ -26,7 +26,7 @@ COPY splat/itwom3.0.cpp splat/itwom3.0.cpp
 # Build CPU binary
 RUN g++ -O2 -std=gnu++11 -pthread -w \
   -o /usr/local/bin/ultra_cli \
-  engine/native/ultra_main.cpp splat/itwom3.0.cpp
+  engine/native/ultra_main.cpp engine/native/itwom_threadsafe.cpp
 
 # Build GPU (OpenCL) binary
 RUN g++ -O2 -std=gnu++11 -w \
@@ -39,7 +39,7 @@ RUN mkdir -p /usr/local/share/ultra \
 
 FROM python:3.12-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends curl ca-certificates \
+  && apt-get install -y --no-install-recommends ca-certificates \
      ocl-icd-libopencl1 \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

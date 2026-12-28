@@ -1,342 +1,169 @@
-import os
-from pathlib import Path
+import io
+import time
+import zipfile
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.ultra.main import app, jobs, persist_job, ULTRA_API_PREFIX
-
+from backend.ultra.geo import to_latlon
+from backend.ultra.main import app
+from backend.ultra.render import EMPTY_TILE
 
 client = TestClient(app)
+LAT, LON = to_latlon(441250.0, 4476250.0)  # middle of a block, open ground
+BASE = {
+    "lat": LAT, "lon": LON, "radius_km": 0.5, "frequency_mhz": 869.525, "tx_height_m": 10, "rx_height_m": 1.5,
+    "tx_power_w": 0.15, "tx_gain_dbi": 3, "rx_gain_dbi": 3, "rx_sensitivity_dbm": -127,
+}  # fmt: skip
 
 
-def _url(path: str) -> str:
-    prefix = ULTRA_API_PREFIX.rstrip("/")
-    suffix = path if path.startswith("/") else f"/{path}"
-    return f"{prefix}{suffix}"
+def run(path="/ultra-api/ultra/jobs", **changes):
+    r = client.post(path, json=BASE | changes)
+    assert r.status_code == 200, r.text
+    job = r.json()
+    deadline = time.monotonic() + 30
+    while job["status"] not in ("coverage_ready", "failed", "cancelled"):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+        job = client.get(f"/ultra-api/ultra/jobs/{job['job_id']}").json()
+    return job
 
 
-def test_health():
-    r = client.get(_url("/health"))
-    assert r.status_code == 200
-    assert r.json() == {"status": "ok"}
+def tile_of(lat, lon, z):
+    n = 1 << z
+    return int((lon + 180) / 360 * n), int((1 - np.arcsinh(np.tan(np.radians(lat))) / np.pi) / 2 * n)
 
 
-def test_terrain_sample_rejects_unknown_coverage():
-    r = client.post(
-        _url("/terrain/sample"),
-        json={"lat": 40.4, "lon": -3.7, "radius_m": 50, "coverage_id": "nope"},
+def test_prefix_and_root():
+    assert client.get("/ultra-api/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("bad", [{"radius_km": 0}, {"radius_km": 500}, {"lat": 95}, {"surface_mode": "x"}])
+def test_rejects_bad_requests(bad):
+    assert client.post("/ultra-api/ultra/jobs", json=BASE | bad).status_code == 422
+
+
+def test_unknown_job_is_404(service):
+    for path in ("ultra/jobs/x", "ultra/jobs/x/preview", "ultra/tiles/1/0/0.png?jobs=x", "ultra/combined/stats?jobs=../x"):
+        assert client.get(f"/ultra-api/{path}").status_code == 404
+
+
+def test_coverage_end_to_end(service):
+    job = run()
+    assert job["status"] == "coverage_ready", job
+    cov, jid = job["coverage"], job["job_id"]
+    # Flat ground and a strong node: the whole disk is covered.
+    assert cov["stats"]["coveredFraction"] > 0.99
+    assert abs(cov["stats"]["areaKm2"] - np.pi * 0.25) < 0.01
+    assert abs(cov["stats"]["maxRangeKm"] - 0.5) < 0.005
+
+    p = cov["preview"]
+    raw = np.frombuffer(client.get(f"/ultra-api/ultra/jobs/{jid}/preview").content, "<i2").reshape(p["height"], p["width"])
+    assert raw[p["height"] // 2, p["width"] // 2] > raw[p["height"] // 2, 5]
+    assert raw[0, 0] == cov["no_signal"]
+
+    z = 15
+    x, y = tile_of(LAT, LON, z)
+    for mode in ("signal", "count"):
+        r = client.get(f"/ultra-api/ultra/tiles/{z}/{x}/{y}.png", params={"jobs": jid, "mode": mode})
+        assert r.content[:4] == b"\x89PNG" and r.content != EMPTY_TILE
+    assert client.get(f"/ultra-api/ultra/tiles/{z}/0/0.png", params={"jobs": jid}).content == EMPTY_TILE
+
+    with zipfile.ZipFile(io.BytesIO(client.get(f"/ultra-api/ultra/jobs/{jid}/export.zip").content)) as f:
+        world = [float(v) for v in f.read("coverage.pgw").split()]
+        assert "25830" in f.read("coverage.png.aux.xml").decode()
+    assert world[:4] == [2.5, 0, 0, -2.5]
+    assert abs(world[4] - (441250 - 500)) < 5 and abs(world[5] - (4476250 + 500)) < 5
+
+
+def test_loss_and_calibration_shift_the_level(service):
+    def centre(**changes):
+        job = run(**changes)
+        p = job["coverage"]["preview"]
+        raw = np.frombuffer(client.get(f"/ultra-api/ultra/jobs/{job['job_id']}/preview").content, "<i2")
+        return raw.reshape(p["height"], p["width"])[p["height"] // 2, p["width"] // 2 + 40]
+
+    base = centre()
+    assert base - centre(system_loss_db=5) == 50
+    assert centre(calibration_db=-7) - base == -70
+
+
+def test_identical_request_is_reused_and_survives_a_restart(service):
+    a = run()
+    assert client.post("/ultra-api/ultra/jobs", json=BASE).json()["job_id"] == a["job_id"]
+    service.jobs.clear()
+    service.load_all()
+    again = client.post("/ultra-api/ultra/jobs", json=BASE).json()
+    assert again["job_id"] == a["job_id"] and again["status"] == "coverage_ready"
+
+
+def test_interrupted_job_can_be_run_again(service):
+    a = run()
+    service.jobs[a["job_id"]]["status"] = "running_native"
+    service.persist(a["job_id"])
+    service.jobs.clear()
+    service.load_all()
+    assert service.jobs[a["job_id"]]["status"] == "failed"
+    b = run()
+    assert b["job_id"] == a["job_id"] and b["status"] == "coverage_ready"
+    assert b["coverage"]["stats"] == a["coverage"]["stats"]
+
+
+def test_download_failure_reaches_the_user(service, fake_ign, monkeypatch):
+    def fail(*a):
+        raise RuntimeError("IGN is down")
+
+    monkeypatch.setattr(fake_ign, "_download", fail)
+    job = run()
+    assert job["status"] == "failed" and "IGN is down" in job["error"]
+
+
+def test_joint_coverage(service):
+    lat, lon = to_latlon(442050.0, 4476250.0)  # 800 m east: the disks overlap
+    ids = [run()["job_id"], run(lat=lat, lon=lon)["job_id"]]
+    s = client.get("/ultra-api/ultra/combined/stats", params={"jobs": ",".join(ids), "threshold": -127}).json()
+    disk = np.pi * 0.25
+    lens = 2 * 0.25 * np.arccos(0.8) - 0.4 * np.sqrt(1 - 0.64) * 1.0
+    assert abs(s["redundant_km2"] - lens) < 0.02
+    assert abs(s["covered_km2"] - (2 * disk - lens)) < 0.03
+    assert s["gap_km2"] < 0.02
+    deaf = client.get("/ultra-api/ultra/combined/stats", params={"jobs": ids[0], "threshold": 0}).json()
+    assert deaf["covered_km2"] == 0 and abs(deaf["gap_km2"] - disk) < 0.02
+
+
+def test_measurements(service):
+    job = run(calibration_db=1)
+    points = []
+    p = job["coverage"]["preview"]
+    raw = np.frombuffer(client.get(f"/ultra-api/ultra/jobs/{job['job_id']}/preview").content, "<i2").reshape(p["height"], p["width"])
+    row = p["height"] // 2
+    for col in range(p["width"] // 2 + 20, p["width"] - 10, 10):
+        lat = p["bounds"]["north"] - (row + 0.5) * p["pixelDegrees"]
+        lon = p["bounds"]["west"] + (col + 0.5) * p["pixelDegrees"]
+        points.append({"lat": lat, "lon": lon, "rssi": raw[row, col] / 10 - 6})
+    points.append({"lat": 41.0, "lon": -3.0, "rssi": -100})
+    r = client.post(f"/ultra-api/ultra/jobs/{job['job_id']}/measurements", json={"points": points}).json()
+    assert r["ignored"] == 1 and r["used"] == len(points) - 1
+    assert abs(r["bias_db"] + 6) < 0.5
+    assert abs(r["suggested_calibration_db"] + 5) < 0.5
+
+
+def test_best_site_prefers_high_ground_away_from_existing(service):
+    first = run()
+    job = run(
+        "/ultra-api/ultra/best-site", radius_km=0.4, search_radius_km=1.2, existing_jobs=[first["job_id"]], max_results=3
     )
-    assert r.status_code == 422
+    assert job["status"] == "coverage_ready", job
+    sites = job["result"]["sites"]
+    assert 1 <= len(sites) <= 3
+    assert sites == sorted(sites, key=lambda s: -s["added_km2"])
+    assert sites[0]["added_km2"] > 0.4  # nearly a full, new disk of 0.5 km2
 
 
-def test_artifact_endpoint_whitelist():
-    r = client.get(_url("/ultra/jobs/unknown-id/artifacts/coverage_signal"))
-    assert r.status_code == 404
-    r = client.get(_url("/ultra/jobs/unknown-id/artifacts/not_allowed"))
-    assert r.status_code == 422
-
-
-def test_create_ultra_job_returns_artifact_urls():
-    r = client.post(
-        _url("/ultra/jobs"),
-        json={
-            "lat": 40.4,
-            "lon": -3.7,
-            "radius_km": 0.05,
-            "frequency_mhz": 869.525,
-            "tx_height_m": 2,
-            "rx_height_m": 1,
-            "tx_power_w": 0.15,
-            "tx_gain_dbi": 3,
-            "rx_gain_dbi": 3,
-            "rx_sensitivity_dbm": -130,
-            "resolution_m": 2.5,
-        },
-    )
-    assert r.status_code == 200
-    body = r.json()
-    assert body["status"] in ("queued", "coverage_ready")
-    assert "job_id" in body
-    if body["status"] == "queued":
-        assert body["progress"]["phase"] == "terrain"
-
-
-def test_cancel_ultra_job_marks_request():
-    job_id = "cancel-me"
-    job = {
-        "status": "queued",
-        "request": {},
-        "estimate": {},
-        "message": "Queued for tiled projected-grid ITM execution.",
-        "cancel_requested": False,
-        "progress": {"phase": "terrain", "fraction": 0.02},
-    }
-    jobs[job_id] = job
-    persist_job(job_id, job)
-    cancel = client.post(_url(f"/ultra/jobs/{job_id}/cancel"))
-    assert cancel.status_code == 200
-    body = cancel.json()
-    assert body.get("cancel_requested") is True
-
-
-def test_ultra_job_request_rejects_bad_radius():
-    r = client.post(
-        _url("/ultra/jobs"),
-        json={
-            "lat": 40.4,
-            "lon": -3.7,
-            "radius_km": -1.0,  # <= 0 is invalid
-            "frequency_mhz": 869.525,
-            "tx_height_m": 2,
-            "rx_height_m": 1,
-            "tx_power_w": 0.15,
-            "tx_gain_dbi": 3,
-            "rx_gain_dbi": 3,
-            "rx_sensitivity_dbm": -130,
-            "resolution_m": 2.5,
-        },
-    )
-    assert r.status_code == 422
-
-    r0 = client.post(
-        _url("/ultra/jobs"),
-        json={
-            "lat": 40.4,
-            "lon": -3.7,
-            "radius_km": 0.0,  # <= 0 is invalid
-            "frequency_mhz": 869.525,
-            "tx_height_m": 2,
-            "rx_height_m": 1,
-            "tx_power_w": 0.15,
-            "tx_gain_dbi": 3,
-            "rx_gain_dbi": 3,
-            "rx_sensitivity_dbm": -130,
-            "resolution_m": 2.5,
-        },
-    )
-    assert r0.status_code == 422
-
-
-def test_default_prefix_is_ultra_api():
-    """The API must mount under /ultra-api by default so it can be reverse-
-    proxied under the frontend's same origin."""
-    assert ULTRA_API_PREFIX == "/ultra-api"
-
-
-def test_prefix_can_be_overridden(monkeypatch: pytest.MonkeyPatch):
-    """Setting ULTRA_API_PREFIX to empty mounts the routes at the root, which
-    is useful for direct dev access on the backend's own port."""
-    from importlib import reload
-    import backend.ultra.main as main_mod
-
-    monkeypatch.setenv("ULTRA_API_PREFIX", "")
-    reload(main_mod)
-    try:
-        direct = TestClient(main_mod.app)
-        assert direct.get("/health").status_code == 200
-        assert direct.post(
-            "/ultra/jobs",
-            json={
-                "lat": 40.4,
-                "lon": -3.7,
-                "radius_km": 0.05,
-                "frequency_mhz": 869.525,
-                "tx_height_m": 2,
-                "rx_height_m": 1,
-                "tx_power_w": 0.15,
-                "tx_gain_dbi": 3,
-                "rx_gain_dbi": 3,
-                "rx_sensitivity_dbm": -130,
-                "resolution_m": 2.5,
-            },
-        ).status_code == 200
-    finally:
-        monkeypatch.delenv("ULTRA_API_PREFIX", raising=False)
-        reload(main_mod)
-
-
-def test_nan_sanitization_in_artifact_json(tmp_path: Path):
-    """Artifact endpoint must sanitize non-standard NaN and Infinity to standard null."""
-    import json
-    import backend.ultra.main as main_mod
-
-    jid = "test-nan-job"
-    main_mod.persist_job(jid, {"status": "coverage_ready", "request": {}})
-    jdir = main_mod.job_dir(jid)
-    try:
-        meta_file = jdir / "surface_meta.json"
-        meta_file.write_text('{\n  "width": 100,\n  "min_value": NaN,\n  "max_value": Infinity\n}\n', encoding="utf-8")
-
-        r = client.get(_url(f"/ultra/jobs/{jid}/artifacts/surface_meta"))
-        assert r.status_code == 200
-        # Must be valid standard JSON (allow_nan=False should not fail)
-        parsed = json.loads(r.text, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(f"Invalid constant: {x}")))
-        assert parsed["min_value"] is None
-        assert parsed["max_value"] is None
-        assert parsed["width"] == 100
-    finally:
-        main_mod.jobs.pop(jid, None)
-        import shutil
-        if jdir.exists():
-            shutil.rmtree(jdir, ignore_errors=True)
-
-
-def test_write_coverage_surface_with_nans_produces_strict_json(tmp_path: Path):
-    """write_surface_artifact must never write literal NaN to surface_meta.json."""
-    import json
-    import numpy as np
-    from backend.ultra.surface import SurfaceGrid
-    from backend.ultra.artifacts import write_surface_artifact
-
-    grid = SurfaceGrid(
-        width=3,
-        height=3,
-        min_x=700000.0,
-        min_y=4300000.0,
-        resolution_m=2.5,
-        mode="dtm_only",
-        values=np.array([[np.nan, 10.0, np.nan], [20.0, np.nan, 30.0], [np.nan, np.nan, np.nan]]),
-    )
-    art = write_surface_artifact(grid, tmp_path)
-    meta_text = Path(art.meta_path).read_text(encoding="utf-8")
-    assert "NaN" not in meta_text
-    assert "Infinity" not in meta_text
-    # Standard JSON parse without NaN extensions
-    parsed = json.loads(meta_text)
-    assert parsed["min_value"] == 10.0
-    assert parsed["max_value"] == 30.0
-
-
-def test_create_ultra_job_reuses_completed_job(tmp_path: Path):
-    """If an identical request has already completed and artifacts exist, return cached result."""
-    import backend.ultra.main as main_mod
-
-    req = {
-        "lat": 40.4,
-        "lon": -3.7,
-        "radius_km": 0.05,
-        "frequency_mhz": 869.525,
-        "tx_height_m": 2,
-        "rx_height_m": 1,
-        "tx_power_w": 0.15,
-        "tx_gain_dbi": 3,
-        "rx_gain_dbi": 3,
-        "rx_sensitivity_dbm": -130,
-        "resolution_m": 2.5,
-        "surface_mode": "dtm_only",
-        "ground_dielectric": 15.0,
-        "ground_conductivity": 0.005,
-        "atmosphere_bending": 301.0,
-        "radio_climate": 5,
-        "polarization": 1,
-        "confidence": 0.95,
-        "reliability": 0.95,
-    }
-    jid = "cached-job-123"
-    jdir = main_mod.job_dir(jid)
-    jdir.mkdir(parents=True, exist_ok=True)
-    try:
-        (jdir / "coverage.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-        (jdir / "coverage.signal_i16le.bin").write_bytes(b"\x00" * 10)
-        (jdir / "surface_meta.json").write_text('{"width": 10}', encoding="utf-8")
-        job_data = {
-            "status": "coverage_ready",
-            "request": req,
-            "message": "Cached run ready.",
-            "progress": {"phase": "finalize", "fraction": 1.0},
-        }
-        main_mod.persist_job(jid, job_data)
-        main_mod.jobs[jid] = job_data
-
-        r = client.post(_url("/ultra/jobs"), json=req)
-        assert r.status_code == 200
-        data = r.json()
-        assert data["job_id"] == jid
-        assert data["status"] == "coverage_ready"
-    finally:
-        main_mod.jobs.pop(jid, None)
-        import shutil
-        if jdir.exists():
-            shutil.rmtree(jdir, ignore_errors=True)
-
-
-def test_coverage_probe_large_radius_never_fails_or_downgrades():
-    """Probing coverage for a 30km radius must not crash with WCS bbox limits and must recommend combined surface mode."""
-    r = client.post(
-        _url("/coverage/probe"),
-        json={"lat": 39.435, "lon": -0.465, "radius_m": 30000.0},
-    )
-    assert r.status_code == 200
-    data = r.json()
-    assert data["recommended_surface_mode"] == "lod_dtm_plus_buildings"
-    assert "error" not in data.get("availability", {}).get("mdsn_e025", {})
-
-
-def test_surface_builder_mixed_coverage_preserves_streets_and_rooftops():
-    """Verify that SurfaceBuilder layers 2.5m buildings and streets sharply without being blurred by 5m DSM."""
-    import numpy as np
-    from backend.ultra.surface import SurfaceBuilder, ArcGrid
-    from backend.ultra.coverage_json import CoverageGrid
-
-    class MockIgn:
-        pass
-
-    class MockCoverage:
-        pass
-
-    def mock_fetch_dtm(min_x, min_y, max_x, max_y, *args, **kwargs):
-        return CoverageGrid(
-            width=10,
-            height=10,
-            min_x=min_x,
-            max_x=max_x,
-            min_y=min_y,
-            max_y=max_y,
-            values=[50.0] * 100,
-        )
-
-    def mock_fetch_arcgrid(cov, min_x, min_y, max_x, max_y, *args, **kwargs):
-        if cov == "mdsn_e025":
-            b_vals = np.full((10, 10), np.nan, dtype=np.float32)
-            b_vals[1, 0] = 15.0  # Rooftop
-            b_vals[1, 1] = 0.0   # Street at (0, 1)
-            return ArcGrid(
-                ncols=10,
-                nrows=10,
-                xllcorner=min_x,
-                yllcorner=min_y,
-                cellsize=2.5,
-                values=b_vals.ravel(),
-                nodata=-9999.0,
-            )
-        return ArcGrid(
-            ncols=5,
-            nrows=5,
-            xllcorner=min_x,
-            yllcorner=min_y,
-            cellsize=5.0,
-            values=[58.0] * 25,
-            nodata=-9999.0,
-        )
-
-    builder = SurfaceBuilder(dsm_client=MockIgn(), coverage_client=MockCoverage())
-    builder._try_fetch_dtm = mock_fetch_dtm
-    builder._try_fetch_arcgrid = mock_fetch_arcgrid
-
-    res = builder.build(lat=40.0, lon=-3.0, radius_m=11.25, resolution_m=2.5, mode="lod_dtm_plus_buildings")
-    vals = res.values
-
-    # Cell (0, 0) is a 2.5m rooftop: ground (50) + building (15) = 65m
-    assert vals[0, 0] == 65.0
-    assert res.sources[0, 0] == 1  # 2.5m LiDAR
-
-    # Cell (0, 1) is a 2.5m street: ground (50) + street (0) = 50m (NOT blurred by 5m DSM which is 58m!)
-    assert vals[0, 1] == 50.0
-    assert res.sources[0, 1] == 1  # 2.5m LiDAR
-
-    # Cell (5, 5) is outside 2.5m coverage: must use 5m DSM (58.0m)
-    assert vals[5, 5] == 58.0
-    assert res.sources[5, 5] == 3  # 5m DSM
-
-
+def test_elevation_probe(service):
+    r = client.post("/ultra-api/elevation/probe", json={"lat": LAT, "lon": LON}).json()
+    assert r["available"] and r["ground_m"] == r["surface_m"] == 100
+    lat, lon = to_latlon(442450.0, 4477450.0)
+    assert client.post("/ultra-api/elevation/probe", json={"lat": lat, "lon": lon}).json()["structure_m"] == 20

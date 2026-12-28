@@ -32,13 +32,25 @@
         <span class="block h-5 w-9 rounded-full bg-surface-3 transition-colors peer-checked:bg-primary"></span>
         <span class="absolute top-0.5 left-0.5 size-4 rounded-full bg-ink transition-transform peer-checked:translate-x-4"></span>
       </span>
-      <span class="text-sm font-medium text-ink">Ultra backend prototype (2.5 m)</span>
+      <span class="text-sm font-medium text-ink">Measured 2.5 m surface (Spain)</span>
     </label>
-    <p class="mt-hint mt-1">Uses the FastAPI backend, measured IGN DSM artifacts, and projected-grid ITM. Tiles run server-side so radius is not capped at 250 m; usable radii depend on IGN coverage (typically up to ~1 km around Spanish cities).</p>
+    <p class="mt-hint mt-1">Computed on your server from IGN LiDAR heights with real buildings: mainland Spain, the Balearic and the Canary Islands, up to 30 km.</p>
 
-    <div v-if="simulation.ultra_backend" class="mt-3">
+    <div v-if="simulation.ultra_backend" class="mt-3 grid grid-cols-2 gap-2">
+      <div>
+        <label for="ultra_surface_mode" class="mt-label">Obstacles</label>
+        <select v-model="simulation.ultra_surface_mode" class="mt-input" id="ultra_surface_mode">
+          <option v-for="m in SURFACE_MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
+        </select>
+      </div>
+      <div>
+        <label for="ultra_calibration_db" class="mt-label">Calibration (dB)</label>
+        <input v-model.number="simulation.ultra_calibration_db" type="number" class="mt-input" id="ultra_calibration_db" min="-60" max="60" step="0.1" />
+      </div>
+      <div class="col-span-2">
       <label for="ultra_backend_url" class="mt-label">Ultra backend URL</label>
       <input v-model="simulation.ultra_backend_url" type="url" class="mt-input" id="ultra_backend_url" :placeholder="defaultUrl" />
+      </div>
     </div>
   </div>
 </template>
@@ -46,6 +58,7 @@
 <script setup lang="ts">
 import { watch } from 'vue';
 import { useStore } from '../store.ts';
+import { SURFACE_MODES } from '../ultraBackend.ts';
 import { defaultUltraBackendUrl } from '../utils.ts';
 const simulation = useStore().splatParams.simulation;
 const defaultUrl = defaultUltraBackendUrl();

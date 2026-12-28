@@ -1,0 +1,120 @@
+import threading
+
+import numpy as np
+import pytest
+
+from backend.ultra import engine as eng
+from backend.ultra.artifacts import build_surface_artifact
+from backend.ultra.coverage import attenuate_canopy, halve, plan_tiles
+from backend.ultra.engine import NO_SIGNAL, Engine, EngineError, find_engine, run_work, select_devices
+from backend.ultra.surface import Cancelled, SurfaceBuilder
+
+PROBE = {
+    "devices": [
+        {"platform": 0, "device": 0, "name": "NVIDIA GeForce RTX 4080", "type": "GPU"},
+        {"platform": 0, "device": 1, "name": "NVIDIA GeForce RTX 3060", "type": "GPU"},
+        {"platform": 1, "device": 0, "name": "Intel(R) UHD Graphics 770", "type": "GPU"},
+        {"platform": 2, "device": 0, "name": "pthread-cpu", "type": "CPU"},
+    ]
+}
+
+
+@pytest.fixture(autouse=True)
+def no_device_env(monkeypatch):
+    for v in ("ULTRA_OPENCL_DEVICES", "ULTRA_OPENCL_DEVICE"):
+        monkeypatch.delenv(v, raising=False)
+
+
+@pytest.mark.parametrize(
+    "wanted, names",
+    [
+        ("", ["4080", "3060"]),
+        ("all_gpu", ["4080", "3060", "770"]),
+        ("all_devices", ["4080", "3060", "770", "cpu"]),
+        ("1", ["3060"]),
+        ("3060, uhd", ["3060", "770"]),
+        ("nonsense", ["4080", "3060"]),
+    ],
+)
+def test_select_devices(monkeypatch, wanted, names):
+    monkeypatch.setenv("ULTRA_OPENCL_DEVICES", wanted)
+    got = [d.name for d in select_devices(PROBE)]
+    assert len(got) == len(names) and all(n in g for n, g in zip(names, got))
+
+
+def test_no_gpu_means_cpu(monkeypatch):
+    assert select_devices(None) == []
+    monkeypatch.setattr(eng, "probe_gpu", lambda b: None)
+    assert find_engine().binary.name == "ultra_cli"
+
+
+@pytest.mark.parametrize("w, h", [(1, 1), (4001, 4001), (24001, 24001), (9000, 700)])
+def test_plan_tiles_covers_everything_once(w, h):
+    tiles = plan_tiles(w, h)
+    assert sum(t.width * t.height for t in tiles) == w * h
+    side = 2048 if max(w, h) > 8192 else 1024
+    assert all(t.x0 % side == 0 and t.y0 % side == 0 for t in tiles)
+    if w >= side // 4:
+        assert min(t.width for t in tiles) >= side // 4  # no slivers
+
+
+def test_halve_keeps_half_covered_cells():
+    n = NO_SIGNAL
+    a = np.array([[-900, -1500, n, n], [-1000, -1600, n, -800], [-900, -900, -900, -900]], dtype="<i2")
+    assert halve(a).tolist() == [[-1000, n], [-900, -900]]
+
+
+def test_attenuate_canopy():
+    s = np.array([-900, -900, NO_SIGNAL], dtype="<i2")
+    attenuate_canopy(s, np.array([0, 15, 15], dtype=np.uint8))
+    assert s[0] == -900 and s[2] == NO_SIGNAL
+    assert -1020 < s[1] < -980  # about 10 dB under 15 m trees
+
+
+def _artifact(tmp_path, fake_ign, radius_m=300):
+    return build_surface_artifact(
+        SurfaceBuilder(fake_ign), tmp_path / "s", lat=40.41, lon=-3.71, radius_m=radius_m, mode="dtm_only"
+    )
+
+
+def test_worker_failure_is_reported(tmp_path, fake_ign):
+    broken = tmp_path / "broken"
+    broken.write_text("#!/bin/sh\necho out of memory >&2\nexit 3\n")
+    broken.chmod(0o755)
+    with pytest.raises(EngineError, match="out of memory"):
+        run_work(Engine(broken), [], [1], lambda w, i: None, threading.Event())
+
+
+def test_cancel_stops_the_run(tmp_path, fake_ign):
+    slow = tmp_path / "slow"
+    slow.write_text("#!/bin/sh\necho ready\nexec sleep 60\n")
+    slow.chmod(0o755)
+    cancel = threading.Event()
+    threading.Timer(0.3, cancel.set).start()
+    with pytest.raises(Cancelled):
+        run_work(Engine(slow), [], [1], lambda w, i: w.run(eng.Tile(0, 0, 1, 1), tmp_path / "t"), cancel)
+
+
+def test_gpu_matches_cpu(tmp_path, fake_ign):
+    """Both runners must agree on real numbers; skipped without a GPU."""
+    gpu, cpu = find_engine(), eng._find_cpu()
+    if not gpu.devices:
+        pytest.skip("no OpenCL GPU")
+    a = build_surface_artifact(
+        SurfaceBuilder(fake_ign), tmp_path / "s", lat=40.415, lon=-3.708, radius_m=1000, mode="lod_dtm_plus_buildings"
+    )
+    request = dict(
+        lat=40.415, lon=-3.708, radius_km=1.0, tx_height_m=10, rx_height_m=1.5, frequency_mhz=869.5, tx_power_w=0.15,
+        tx_gain_dbi=3, rx_gain_dbi=3, system_loss_db=2, calibration_db=0, rx_sensitivity_dbm=-127, ground_dielectric=15,
+        ground_conductivity=0.005, atmosphere_bending=301, radio_climate=5, polarization=1, confidence=0.95, reliability=0.95,
+    )  # fmt: skip
+    out = []
+    for e in (cpu, Engine(gpu.binary, gpu.kernel, gpu.devices[-1:])):
+        run_work(
+            e, eng.runner_args(a, request), [eng.Tile(0, 0, a.width, a.height)],
+            lambda w, t: w.run(t, tmp_path / "t"), threading.Event(),
+        )  # fmt: skip
+        out.append(np.fromfile(tmp_path / "t.signal_i16le.bin", dtype="<i2").astype(int))
+    assert ((out[0] == NO_SIGNAL) == (out[1] == NO_SIGNAL)).all()
+    diff = np.abs(out[0] - out[1])
+    assert (diff <= 10).mean() > 0.999

@@ -51,6 +51,9 @@ jobs:
       - name: Tests (golden, terrain, engine invariants)
         run: pnpm test
 
+      - name: Build the native ultra runner
+        run: bash engine/build_native.sh
+
       - name: Ultra backend tests
         run: python -m pytest tests/ultra
 

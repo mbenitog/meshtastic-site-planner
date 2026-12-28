@@ -65,6 +65,7 @@
       <Section title="Simulation Options"><Simulation /></Section>
       <Section title="Display" :default-open="true"><Display /></Section>
       <Section title="Point-to-point link"><PointToPoint /></Section>
+      <Section title="Network planning"><NetworkPlanning /></Section>
 
       <div v-if="store.localSites.length" class="pt-1">
         <div class="mb-2 text-xs font-bold tracking-[0.08em] text-ink-muted uppercase">Simulated sites</div>
@@ -181,6 +182,7 @@ import Environment from './components/Environment.vue';
 import Simulation from './components/Simulation.vue';
 import Display from './components/Display.vue';
 import PointToPoint from './components/PointToPoint.vue';
+import NetworkPlanning from './components/NetworkPlanning.vue';
 import AppDrawer from './components/ui/AppDrawer.vue';
 import Section from './components/ui/Section.vue';
 import MapLegend from './components/ui/MapLegend.vue';
@@ -239,8 +241,8 @@ const progressLabel = () => {
   if (!p) return '';
   if (store.splatParams.simulation.ultra_backend) {
     if (p.phase === 'terrain') return `Preparing measured surface (${Math.round(p.fraction * 100)}%)`;
-    if (p.phase === 'compute') return `Running ultra ITM tiles (${Math.round(p.fraction * 100)}%)`;
-    return 'Rendering ultra artifacts…';
+    if (p.phase === 'compute') return `Computing coverage (${Math.round(p.fraction * 100)}%)`;
+    return 'Finishing…';
   }
   if (p.phase === 'terrain') return `Downloading terrain (${p.completed}/${p.total} tiles)`;
   if (p.phase === 'compute') return `Computing coverage (${Math.round(p.fraction * 100)}%)`;

@@ -41,7 +41,8 @@ location /ultra-api/ {
    The cell grows with the radius: 2.5 m up to 50 km and 5 m up to 150.
 2. **Coverage** (`engine.py`, `coverage.py`). One persistent process per GPU
    takes tiles from a queue. The kernel walks each path directly over the
-   surface in device memory. An interrupted job resumes when requested again.
+   surface in device memory. It looks for the horizons with two small tables of
+   the highest ground around each block, which let it skip most of the path. An interrupted job resumes when requested again.
 3. **Map** (`render.py`). `signal.bin` holds the levels in compressed
    chunks (`signalfile.py`), at full detail and repeatedly halved. Map tiles are rendered on request from the level
    that matches the zoom, so changing colours never recomputes anything and the

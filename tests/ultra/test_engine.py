@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 
 from backend.ultra import engine as eng
-from backend.ultra.artifacts import build_surface_artifact
+from backend.ultra.artifacts import SurfaceArtifact, build_surface_artifact
 from backend.ultra.coverage import attenuate_canopy, halve, plan_tiles
 from backend.ultra.engine import NO_SIGNAL, Engine, EngineError, find_engine, run_work, select_devices
+from backend.ultra.geo import PENINSULA, to_xy
 from backend.ultra.surface import Cancelled, SurfaceBuilder
 
 PROBE = {
@@ -95,6 +96,14 @@ def test_cancel_stops_the_run(tmp_path, fake_ign):
         run_work(Engine(slow), [], [1], lambda w, i: w.run(eng.Tile(0, 0, 1, 1), tmp_path / "t"), cancel)
 
 
+def _request(lat, lon, radius_km):
+    return dict(
+        lat=lat, lon=lon, radius_km=radius_km, tx_height_m=10, rx_height_m=1.5, frequency_mhz=869.5, tx_power_w=0.15,
+        tx_gain_dbi=3, rx_gain_dbi=3, system_loss_db=2, calibration_db=0, rx_sensitivity_dbm=-127, ground_dielectric=15,
+        ground_conductivity=0.005, atmosphere_bending=301, radio_climate=5, polarization=1, confidence=0.95, reliability=0.95,
+    )  # fmt: skip
+
+
 def test_gpu_matches_cpu(tmp_path, fake_ign):
     """Both runners must agree on real numbers; skipped without a GPU."""
     gpu, cpu = find_engine(), eng._find_cpu()
@@ -103,11 +112,7 @@ def test_gpu_matches_cpu(tmp_path, fake_ign):
     a = build_surface_artifact(
         SurfaceBuilder(fake_ign), tmp_path / "s", lat=40.415, lon=-3.708, radius_m=1000, mode="lod_dtm_plus_buildings"
     )
-    request = dict(
-        lat=40.415, lon=-3.708, radius_km=1.0, tx_height_m=10, rx_height_m=1.5, frequency_mhz=869.5, tx_power_w=0.15,
-        tx_gain_dbi=3, rx_gain_dbi=3, system_loss_db=2, calibration_db=0, rx_sensitivity_dbm=-127, ground_dielectric=15,
-        ground_conductivity=0.005, atmosphere_bending=301, radio_climate=5, polarization=1, confidence=0.95, reliability=0.95,
-    )  # fmt: skip
+    request = _request(40.415, -3.708, 1.0)
     out = []
     for e in (cpu, Engine(gpu.binary, gpu.kernel, gpu.devices[-1:])):
         run_work(
@@ -118,3 +123,37 @@ def test_gpu_matches_cpu(tmp_path, fake_ign):
     assert ((out[0] == NO_SIGNAL) == (out[1] == NO_SIGNAL)).all()
     diff = np.abs(out[0] - out[1])
     assert (diff <= 10).mean() > 0.999
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_gpu_matches_cpu_on_long_rough_paths(tmp_path, monkeypatch, split):
+    """The GPU skips stretches of the path that cannot form the horizon; the CPU
+    looks at every sample. Hills, plus scattered buildings of up to 40 m."""
+    gpu, cpu = find_engine(), eng._find_cpu()
+    if not gpu.devices:
+        pytest.skip("no OpenCL GPU")
+    if split:
+        monkeypatch.setenv("ULTRA_FORCE_CROP", "1")
+    n, rng = 3001, np.random.default_rng(1)
+    y, x = np.mgrid[0:n, 0:n]
+    ground = 600 + 60 * np.sin(x / 310) * np.cos(y / 270) + 15 * np.sin((x + 2 * y) / 90)
+    towers = np.kron(rng.integers(1, 41, (301, 301)) * (rng.random((301, 301)) < 0.05), np.ones((10, 10)))[:n, :n]
+    (ground + towers).astype("<i2").tofile(tmp_path / "s.bin")
+    lat, lon = 40.415, -3.708
+    tx, ty = to_xy(lat, lon, PENINSULA)
+    res = 2.5
+    west, north = tx - 1400 * res, ty + 1300 * res  # off centre: all kinds of path lengths
+    a = SurfaceArtifact(
+        str(tmp_path / "s.bin"), n, n, res, west, north - (n - 1) * res, west + (n - 1) * res, north, {}, [], "dtm_only"
+    )
+    out = []
+    for e in (cpu, Engine(gpu.binary, gpu.kernel, gpu.devices[-1:])):
+        run_work(
+            e, eng.runner_args(a, _request(lat, lon, 20.0)), [eng.Tile(0, 0, 334, 334, 9)],
+            lambda w, t: w.run(t, tmp_path / "t"), threading.Event(),
+        )  # fmt: skip
+        out.append(np.fromfile(tmp_path / "t.signal_i16le.bin", dtype="<i2").astype(int))
+    diff = np.abs(out[0] - out[1])
+    assert (diff <= 1).mean() > 0.995
+    # About 0.14 % differ more: rounding tips the model between two of its cases.
+    assert (diff <= 10).mean() > 0.998

@@ -537,7 +537,7 @@ static void lrprop(real_t d, private prop_type* prop, private propa_type* propa,
 }
 
 /* ----------------------------------------------------------------------- */
-/* z1sq1 / qtile over the private, resampled d1thx profile                 */
+/* z1sq1 / spread over the private, resampled d1thx profile                 */
 /* ----------------------------------------------------------------------- */
 
 /* From here to avar everything is float in both builds: heights are whole
@@ -577,47 +577,48 @@ static void z1sq1(private float* z, float x1, float x2,
     *zn = a + b * (xn - xb);
 }
 
-static float qtile(int nn, private float* a, int ir)
+/* k-th (from 0) highest of the values listed in bin `b`, which few share */
+static float pick(private const float* a, private const uchar* bin, int n, int b, int k)
 {
-    float q = 0.0f, r;
-    int m, n, i, j, j1 = 0, i0 = 0, k;
-    int done = 0;
-    int goto10 = 1;
-    m = 0;
-    n = nn;
-    k = imin(imax(0, ir), n);
-    while (!done) {
-        if (goto10) {
-            q = a[k];
-            i0 = m;
-            j1 = n;
+    float below = INFINITY;
+    for (;;) {
+        float best = -INFINITY;
+        int same = 0;
+        for (int i = 0; i < n; i++) {
+            if (bin[i] != b || a[i] >= below) continue;
+            if (a[i] > best) { best = a[i]; same = 1; }
+            else if (a[i] == best) same++;
         }
-        i = i0;
-        while (i <= n && a[i] >= q) i++;
-        if (i > n) i = n;
-        j = j1;
-        while (j >= m && a[j] <= q) j--;
-        if (j < m) j = m;
-        if (i < j) {
-            r = a[i]; a[i] = a[j]; a[j] = r;
-            i0 = i + 1;
-            j1 = j - 1;
-            goto10 = 0;
-        } else if (i < k) {
-            a[k] = a[i];
-            a[i] = q;
-            m = i + 1;
-            goto10 = 1;
-        } else if (j > k) {
-            a[k] = a[j];
-            a[j] = q;
-            n = j - 1;
-            goto10 = 1;
-        } else {
-            done = 1;
-        }
+        if (k < same || !same) return best;
+        k -= same;
+        below = best;
     }
-    return q;
+}
+
+/* Difference between the hi-th highest and the lo-th lowest (both from 0) of
+ * the n values of a, once the line za + zb * j is taken from them. */
+static float spread(private float* a, int n, float za, float zb, int hi, int lo)
+{
+    uchar bin[D1THX_LEN], count[64];
+    float top = -INFINITY, low = INFINITY;
+    int j, b0, b1;
+    for (j = 0; j < n; j++) {
+        float v = a[j] - (za + zb * (float)j);
+        a[j] = v;
+        top = fmax(top, v);
+        low = fmin(low, v);
+    }
+    if (!(top > low)) return 0.0f;
+    for (j = 0; j < 64; j++) count[j] = 0;
+    float scale = 63.0f / (top - low);
+    for (j = 0; j < n; j++) {
+        int b = (int)((a[j] - low) * scale);
+        bin[j] = (uchar)b;
+        count[b]++;
+    }
+    for (b1 = 63; hi >= count[b1]; b1--) hi -= count[b1];
+    for (b0 = 0; lo >= count[b0]; b0++) lo -= count[b0];
+    return pick(a, bin, n, b1, hi) - pick(a, bin, n, b0, count[b0] - 1 - lo);
 }
 
 /* ----------------------------------------------------------------------- */
@@ -767,7 +768,7 @@ static float avar(float zzt, float zzl, float zzc,
 /* with a 32.32 fixed-point DDA straight over the int16 surface, so there  */
 /* is no per-work-item profile buffer and VRAM no longer limits batching.  */
 /*                                                                         */
-/*   - profile sums (zsys, z1sq1) are exact integers                       */
+/*   - profile sums (z1sq1) are exact integers                             */
 /*   - the horizon search compares in FP32 and only records WHICH sample   */
 /*     is the horizon; the angles are then evaluated in real_t             */
 /*   - all remaining per-cell ITM maths stays in real_t (FP64 if present)  */
@@ -814,19 +815,89 @@ static void ray_init(private ray_t* r, __global const short* surf, int w, int h,
     r->dr = ray_step(dy, r->np);
 }
 
-/* sum of samples a..b inclusive */
-static long ray_sum(private const ray_t* r, int a, int b)
+/* mean of samples a..b inclusive, from about 512 of them at most: it only
+ * serves to estimate the air density, where a metre more or less is nothing */
+static real_t ray_mean(private const ray_t* r, int a, int b)
 {
+    int step = imax(1, (b - a + 1) >> 9), n = 0, s = 0;
     long c = r->c0 + r->dc * (long)a, y = r->r0 + r->dr * (long)a;
-    int s = 0;          /* 32767 * 65536 samples fit */
-    for (int i = a; i <= b; i++) {
+    long dc = r->dc * (long)step, dr = r->dr * (long)step;
+    for (int i = a; i <= b; i += step) {
         s += (int)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
-        c += r->dc; y += r->dr;
+        n++;
+        c += dc; y += dr;
     }
-    return (long)s;
+    return (real_t)s / (real_t)n;
 }
 
-static void ray_hzns(private const ray_t* r, private prop_type* prop)
+/* Highest ground around each block of 1 << NEAR_SHIFT (or FAR_SHIFT) cells,
+ * counting a margin of one block on every side (build_near, build_far). One
+ * read then bounds all the samples within a block's length of a point, so the
+ * search below skips stretches that lie wholly under the line to the horizon
+ * found so far, which are nearly all of them. */
+#define NEAR_SHIFT 3
+#define FAR_SHIFT 6
+
+typedef struct {
+    __global const short* near;
+    __global const short* far;
+    int near_w, far_w;
+} peaks_t;
+
+/* Whether the samples within `reach` metres of sample mid, which is s metres
+ * from the end of the ray, all stay below the line. The line curves upwards, so
+ * its tangent at mid bounds it; 2 cm cover the rounding of floats. */
+static int all_below(private const ray_t* r, __global const short* top, int top_w, int shift,
+                     int mid, float reach, float s, float z0, float qc, float t)
+{
+    int c = (int)((r->c0 + r->dc * (long)mid) >> 32) >> shift;
+    int y = (int)((r->r0 + r->dr * (long)mid) >> 32) >> shift;
+    float z = (float)top[(size_t)y * (size_t)top_w + (size_t)c];
+    return z - z0 < (qc * s + t) * s - fabs(t + 2.0f * qc * s) * reach - 0.02f;
+}
+
+/* Sample that forms the horizon seen from one end of the ray, as a distance in
+ * samples from that end; 0 if the other end is in sight. Of equals it returns
+ * the one nearest to the TX. */
+static int ray_horizon(private const ray_t* r, private const peaks_t* p, int from_rx,
+                       float z0, float qc, float t)
+{
+    int np = r->np, k = 1, found = 0;
+    float xi = (float)r->xi;
+    long dc = from_rx ? -r->dc : r->dc, dr = from_rx ? -r->dr : r->dr;
+    while (k < np) {
+        int n = np - k;
+        if (n >= 2 << FAR_SHIFT && ((k - 1) & ((2 << FAR_SHIFT) - 1)) == 0) {
+            int m = k + (1 << FAR_SHIFT);
+            if (all_below(r, p->far, p->far_w, FAR_SHIFT, from_rx ? np - m : m,
+                          (float)(1 << FAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
+                k += 2 << FAR_SHIFT;
+                continue;
+            }
+        }
+        if (n >= 2 << NEAR_SHIFT) {
+            int m = k + (1 << NEAR_SHIFT);
+            n = 2 << NEAR_SHIFT;
+            if (all_below(r, p->near, p->near_w, NEAR_SHIFT, from_rx ? np - m : m,
+                          (float)(1 << NEAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
+                k += n;
+                continue;
+            }
+        }
+        int i = from_rx ? np - k : k;
+        long c = r->c0 + r->dc * (long)i, y = r->r0 + r->dr * (long)i;
+        for (int end = k + n; k < end; k++) {
+            float z = (float)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
+            float s = (float)k * xi;
+            float e = (z - z0) - (qc * s + t) * s;
+            if (e > 0.0f || (from_rx && e == 0.0f)) { t += e / s; found = k; }
+            c += dc; y += dr;
+        }
+    }
+    return found;
+}
+
+static void ray_hzns(private const ray_t* r, private const peaks_t* p, private prop_type* prop)
 {
     int np = r->np;
     real_t xi = r->xi;
@@ -841,30 +912,16 @@ static void ray_hzns(private const ray_t* r, private prop_type* prop)
     prop->dl[1] = prop->dist;
     if (np < 2) return;
 
-    float fxi = (float)xi, fqc = (float)qc, fza = (float)za, fzb = (float)zb;
-    float t0 = (float)prop->the[0], t1 = (float)prop->the[1];
-    int i0 = 0, i1 = 0;
-    long c = r->c0 + r->dc, y = r->r0 + r->dr;
-    for (int i = 1; i < np; i++) {
-        float z = (float)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
-        float sa = (float)i * fxi;
-        float sb = (float)(np - i) * fxi;
-        float e = (z - fza) - (fqc * sa + t0) * sa;
-        if (e > 0.0f) { t0 += e / sa; i0 = i; }
-        if (i0) {
-            e = (z - fzb) - (fqc * sb + t1) * sb;
-            if (e > 0.0f) { t1 += e / sb; i1 = i; }
-        }
-        c += r->dc; y += r->dr;
-    }
-    if (i0) {
-        real_t s = (real_t)i0 * xi;
-        prop->the[0] = ((real_t)ray_z(r, i0) - za) / s - qc * s;
-        prop->dl[0] = s;
-    }
+    int i0 = ray_horizon(r, p, 0, (float)za, (float)qc, (float)prop->the[0]);
+    if (!i0) return;
+    real_t s = (real_t)i0 * xi;
+    prop->the[0] = ((real_t)ray_z(r, i0) - za) / s - qc * s;
+    prop->dl[0] = s;
+    /* Outwards from the RX: the steepest obstacle is usually close. */
+    int i1 = ray_horizon(r, p, 1, (float)zb, (float)qc, (float)prop->the[1]);
     if (i1) {
-        real_t s = (real_t)(np - i1) * xi;
-        prop->the[1] = ((real_t)ray_z(r, i1) - zb) / s - qc * s;
+        s = (real_t)i1 * xi;
+        prop->the[1] = ((real_t)ray_z(r, np - i1) - zb) / s - qc * s;
         prop->dl[1] = s;
     }
 }
@@ -905,7 +962,7 @@ static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
 {
     float s[D1THX_LEN];
     int np = r->np, ka, kb, n, k, j;
-    float sn, za, zb, v;
+    float sn, za, zb;
     real_t xa = x1 / r->xi, xb = x2 / r->xi;
     if (xb - xa < (real_t)2.0) return (real_t)0.0;
     ka = imin(imax(4, (int)((real_t)0.1 * (xb - xa + (real_t)8.0))), 25);
@@ -929,18 +986,16 @@ static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
     }
     z1sq1(s, 0.0f, sn, &za, &zb);
     zb = (zb - za) / sn;
-    for (j = 0; j < n; j++) s[j+2] -= za + zb * (float)j;
-    v = qtile(n-1, s+2, ka-1) - qtile(n-1, s+2, kb-1);
-    return (real_t)v / ((real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3));
+    return (real_t)spread(s + 2, n, za, zb, ka - 1, n - kb) / ((real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3));
 }
 
-static void ray_qlrpfl(private const ray_t* r, private prop_type* prop,
+static void ray_qlrpfl(private const ray_t* r, private const peaks_t* peaks, private prop_type* prop,
                        private propa_type* propa, private itm_state* st)
 {
     int j;
     real_t xl[2], q, za, zb, temp;
     prop->dist = (real_t)r->np * r->xi;
-    ray_hzns(r, prop);
+    ray_hzns(r, peaks, prop);
     for (j = 0; j < 2; j++)
         xl[j] = rmin((real_t)15.0 * prop->hg[j], (real_t)0.1 * prop->dl[j]);
     xl[1] = prop->dist - xl[1];
@@ -975,12 +1030,38 @@ static void ray_qlrpfl(private const ray_t* r, private prop_type* prop,
     lrprop((real_t)0.0, prop, propa, st);
 }
 
+/* The tables of peaks_t, one work-item per block. */
+__kernel void build_near(__global const short* surf, int w, int h, __global short* out, int out_w)
+{
+    int bx = (int)get_global_id(0), by = (int)get_global_id(1), b = 1 << NEAR_SHIFT;
+    int x0 = imax(0, bx * b - b), x1 = imin(w, bx * b + 2 * b);
+    int y0 = imax(0, by * b - b), y1 = imin(h, by * b + 2 * b);
+    short top = -32768;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            top = max(top, surf[(size_t)y * (size_t)w + (size_t)x]);
+    out[(size_t)by * (size_t)out_w + (size_t)bx] = top;
+}
+
+__kernel void build_far(__global const short* near, int w, int h, __global short* out, int out_w)
+{
+    int bx = (int)get_global_id(0), by = (int)get_global_id(1), b = 1 << (FAR_SHIFT - NEAR_SHIFT);
+    int x0 = imax(0, bx * b - b), x1 = imin(w, bx * b + 2 * b);
+    int y0 = imax(0, by * b - b), y1 = imin(h, by * b + 2 * b);
+    short top = -32768;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            top = max(top, near[(size_t)y * (size_t)w + (size_t)x]);
+    out[(size_t)by * (size_t)out_w + (size_t)bx] = top;
+}
+
 /* One work-item per cell of rows [row_start, row_start + get_global_size(1)).
  * link_const = 10*log10(1000 * tx_power_w) + tx_gain + 2.14 + rx_gain, so
  * dbm = link_const - loss (algebraically identical to the CPU runner).
  * out_* are tile-relative; err_counts has 6 bins like ultra_main.cpp. */
 __kernel void itm_stream_kernel(
     __global const short* surface, int surf_w, int surf_h,
+    __global const short* near, __global const short* far, int near_w, int far_w,
     int tx_col, int tx_row, real_t resolution,
     real_t tht_m, real_t rht_m,
     real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
@@ -1003,6 +1084,7 @@ __kernel void itm_stream_kernel(
         return;
     }
 
+    peaks_t peaks = {near, far, near_w, far_w};
     ray_t ray;
     ray_init(&ray, surface, surf_w, surf_h, tx_col, tx_row,
              col, row, resolution);
@@ -1021,10 +1103,10 @@ __kernel void itm_stream_kernel(
     /* mean elevation of the central 80 % (elev[] indices ja-1..jb-1) */
     int ja = (int)((real_t)3.0 + (real_t)0.1 * (real_t)ray.np);
     int jb = ray.np - ja + 6;
-    real_t zsys = (real_t)ray_sum(&ray, ja - 3, imin(jb - 3, ray.np)) / (real_t)(jb - ja + 1);
+    real_t zsys = ray_mean(&ray, ja - 3, imin(jb - 3, ray.np));
 
     qlrps(frq_mhz, zsys, eno_ns_surfref, pol, eps_dielect, sgm_conductivity, &prop);
-    ray_qlrpfl(&ray, &prop, &propa, &st);
+    ray_qlrpfl(&ray, &peaks, &prop, &propa, &st);
     real_t loss = avar(zr, (real_t)0.0, zc, &prop, &propv)
         + (real_t)32.45 + (real_t)20.0 * log10(frq_mhz)
         + (real_t)20.0 * log10(prop.dist / (real_t)1000.0);

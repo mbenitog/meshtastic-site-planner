@@ -315,6 +315,10 @@ int main(int argc, char **argv) {
     if (!prog) return 1;
     cl_kernel kern = clCreateKernel(prog, "itm_stream_kernel", &e);
     CL_CHECK(e);
+    cl_kernel build_near = clCreateKernel(prog, "build_near", &e);
+    CL_CHECK(e);
+    cl_kernel build_far = clCreateKernel(prog, "build_far", &e);
+    CL_CHECK(e);
 
     cl_ulong global_mem = 0, max_alloc = 0;
     clGetDeviceInfo(pick.device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(global_mem), &global_mem, NULL);
@@ -327,29 +331,56 @@ int main(int argc, char **argv) {
     if (getenv("ULTRA_FORCE_CROP")) crop = true;
     fprintf(stderr, "opencl device: %s (%s), surface %zu MB%s\n", pick.name, fp64 ? "FP64" : "FP32",
             surf_bytes >> 20, crop ? ", split at the transmitter" : "");
-    cl_mem d_surf = NULL;
-    if (!crop) {
-        d_surf = clCreateBuffer(ctx, CL_MEM_READ_ONLY, surf_bytes, NULL, &e);
-        CL_CHECK(e);
-        CL_CHECK(clEnqueueWriteBuffer(q, d_surf, CL_TRUE, 0, surf_bytes, surface, 0, NULL, NULL));
-    }
 
-    cl_mem quads[4] = {NULL, NULL, NULL, NULL};
-    int quad_col = -1, quad_row = -1;
-    bool use_quads = (double)surf_bytes <= 0.7 * (double)global_mem;
-    auto upload = [&](const UltraParams &p, int ox, int oy, int sw, int sh) -> cl_mem {
-        cl_mem m = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)sw * sh * sizeof(int16_t), NULL, &e);
+    /* A piece of the surface on the device, with its tables of peaks. */
+    struct Piece {
+        cl_mem surf = NULL, near = NULL, far = NULL;
+        int near_w = 0, far_w = 0;
+    };
+    auto release = [](Piece &m) {
+        for (cl_mem b : {m.surf, m.near, m.far}) if (b) clReleaseMemObject(b);
+        m = Piece();
+    };
+    /* Highest value around every block of `block` cells of a w * h grid. */
+    auto peaks = [&](cl_kernel k, cl_mem from, int w, int h, int block, int *out_w) -> cl_mem {
+        size_t gw = (w + block - 1) / block, gh = (h + block - 1) / block;
+        cl_mem out = clCreateBuffer(ctx, CL_MEM_READ_WRITE, gw * gh * sizeof(int16_t), NULL, &e);
+        CL_CHECK(e);
+        *out_w = (int)gw;
+        CL_CHECK(clSetKernelArg(k, 0, sizeof(from), &from));
+        CL_CHECK(clSetKernelArg(k, 1, sizeof(w), &w));
+        CL_CHECK(clSetKernelArg(k, 2, sizeof(h), &h));
+        CL_CHECK(clSetKernelArg(k, 3, sizeof(out), &out));
+        CL_CHECK(clSetKernelArg(k, 4, sizeof(int), out_w));
+        for (size_t r = 0; r < gh; r += 256) {  /* in slices, like the tiles */
+            size_t offset[2] = {0, r}, global[2] = {gw, std::min<size_t>(256, gh - r)};
+            CL_CHECK(clEnqueueNDRangeKernel(q, k, 2, offset, global, NULL, 0, NULL, NULL));
+            CL_CHECK(clFinish(q));
+        }
+        return out;
+    };
+    auto upload = [&](int ox, int oy, int sw, int sh) -> Piece {
+        Piece m;
+        m.surf = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)sw * sh * sizeof(int16_t), NULL, &e);
         CL_CHECK(e);
         size_t zero[3] = {0, 0, 0}, host[3] = {(size_t)ox * 2, (size_t)oy, 0};
-        size_t region[3] = {(size_t)sw * 2, (size_t)sh, 1};
-        CL_CHECK(clEnqueueWriteBufferRect(q, m, CL_TRUE, zero, host, region, (size_t)sw * 2, 0,
-                                          (size_t)p.width * 2, 0, surface, 0, NULL, NULL));
+        size_t region[3] = {(size_t)sw * 2, (size_t)sh, 1}, pitch = (size_t)params.width * 2;
+        CL_CHECK(clEnqueueWriteBufferRect(q, m.surf, CL_TRUE, zero, host, region, (size_t)sw * 2, 0,
+                                          pitch, 0, surface, 0, NULL, NULL));
+        int near_h = (sh + 7) / 8;
+        m.near = peaks(build_near, m.surf, sw, sh, 8, &m.near_w);      /* 1 << NEAR_SHIFT */
+        m.far = peaks(build_far, m.near, m.near_w, near_h, 8, &m.far_w); /* FAR - NEAR */
         return m;
     };
+    Piece whole;
+    if (!crop) whole = upload(0, 0, params.width, params.height);
 
+    Piece quads[4];
+    int quad_col = -1, quad_row = -1;
+    bool use_quads = (double)surf_bytes <= 0.7 * (double)global_mem;
     auto compute = [&](const UltraParams &p, const UltraTile &t, UltraOutput &out) -> bool {
         int ox = 0, oy = 0, sw = p.width, sh = p.height;
-        cl_mem surf = d_surf;
+        Piece piece = whole;
         bool temporary = false;
         if (crop) {
             int x1 = t.x0 + (t.w - 1) * t.step, y1 = t.y0 + (t.h - 1) * t.step;
@@ -359,7 +390,7 @@ int main(int argc, char **argv) {
             if (use_quads && (right || x1 <= p.tx_col) && (below || y1 <= p.tx_row) &&
                 (size_t)qw * qh * 2 <= max_alloc) {
                 if (quad_col != p.tx_col || quad_row != p.tx_row) {
-                    for (cl_mem &m : quads) { if (m) clReleaseMemObject(m); m = NULL; }
+                    for (Piece &m : quads) release(m);
                     quad_col = p.tx_col;
                     quad_row = p.tx_row;
                 }
@@ -367,15 +398,15 @@ int main(int argc, char **argv) {
                 oy = below ? p.tx_row : 0;
                 sw = qw;
                 sh = qh;
-                cl_mem &m = quads[right + 2 * below];
-                if (!m) m = upload(p, ox, oy, sw, sh);
-                surf = m;
+                Piece &m = quads[right + 2 * below];
+                if (!m.surf) m = upload(ox, oy, sw, sh);
+                piece = m;
             } else {
                 ox = std::min(p.tx_col, t.x0);
                 oy = std::min(p.tx_row, t.y0);
                 sw = std::max(p.tx_col, x1) - ox + 1;
                 sh = std::max(p.tx_row, y1) - oy + 1;
-                surf = upload(p, ox, oy, sw, sh);
+                piece = upload(ox, oy, sw, sh);
                 temporary = true;
             }
         }
@@ -395,7 +426,8 @@ int main(int argc, char **argv) {
             if (fp64) arg(sizeof(v), &v); else arg(sizeof(f), &f);
         };
         cl_long radius2 = p.radius2;
-        arg(sizeof(surf), &surf); arg_i(sw); arg_i(sh);
+        arg(sizeof(cl_mem), &piece.surf); arg_i(sw); arg_i(sh);
+        arg(sizeof(cl_mem), &piece.near); arg(sizeof(cl_mem), &piece.far); arg_i(piece.near_w); arg_i(piece.far_w);
         arg_i(p.tx_col - ox); arg_i(p.tx_row - oy); arg_r(p.resolution);
         arg_r(p.tx_height); arg_r(p.rx_height);
         arg_r(p.eps); arg_r(p.sgm); arg_r(p.bend);
@@ -430,7 +462,7 @@ int main(int argc, char **argv) {
         clReleaseMemObject(d_sig);
         clReleaseMemObject(d_mask);
         clReleaseMemObject(d_err);
-        if (temporary) clReleaseMemObject(surf);
+        if (temporary) release(piece);
         return true;
     };
     return ultra_main_loop(argc, argv, params, compute);

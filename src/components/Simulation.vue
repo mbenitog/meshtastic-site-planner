@@ -13,12 +13,12 @@
       <div class="col-span-2">
         <label for="simulation_extent" class="mt-label">Max Range (km)</label>
         <input v-model="simulation.simulation_extent" type="number" class="mt-input" id="simulation_extent" :min="simulation.ultra_backend ? 0.02 : 1" :max="!simulation.ultra_backend && simulation.high_resolution ? 70 : 150" :step="simulation.ultra_backend ? 0.01 : 1" />
-        <div class="mt-2 grid grid-cols-4 gap-2" role="group" aria-label="Range presets">
+        <div class="mt-2 grid grid-cols-5 gap-1" role="group" aria-label="Range presets">
           <button
             v-for="r in RANGES"
             :key="r.km"
             type="button"
-            class="mt-btn mt-btn-sm"
+            class="mt-btn mt-btn-sm whitespace-nowrap px-1"
             :class="Number(simulation.simulation_extent) === r.km ? 'mt-btn-primary' : 'mt-btn-secondary'"
             :aria-pressed="Number(simulation.simulation_extent) === r.km"
             @click="setRange(r.km)"

@@ -37,6 +37,7 @@ export const SURFACE_MODES: Array<{ value: UltraSurfaceMode; label: string }> = 
 /** Range presets, km, and the cell the backend uses up to each (DETAIL in
  * backend/ultra/surface.py). */
 export const RANGES = [
+  { km: 10, cellM: 2.5 },
   { km: 30, cellM: 2.5 },
   { km: 50, cellM: 2.5 },
   { km: 100, cellM: 5 },

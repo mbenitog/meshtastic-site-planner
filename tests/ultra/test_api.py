@@ -220,3 +220,18 @@ def test_long_profile_keeps_narrow_obstacles(fake_ign):
     assert len(p["surface_m"]) == MAX_POINTS
     assert p["surface_m"][0] == 100  # trees cleared around the mast
     assert {100, 110, 120} == set(p["surface_m"])
+
+
+def test_cancelled_job_frees_its_surface(service, monkeypatch):
+    seen = []
+
+    def cancelled_while_computing(engine, artifact, request, out, **_):
+        seen.append((out / "surface_i16le.bin").exists())
+        raise service.Cancelled()
+
+    monkeypatch.setattr(service, "compute_coverage", cancelled_while_computing)
+    job = run()
+    job_id = job["job_id"]
+    assert seen == [True]
+    assert job["status"] == "cancelled"
+    assert [p.name for p in service.job_dir(job_id).iterdir()] == ["job.json"]

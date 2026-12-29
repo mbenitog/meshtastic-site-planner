@@ -145,6 +145,7 @@ def run(job_id: str) -> None:
         job |= {"status": READY, "message": "Done.", "progress": {"phase": "finalize", "fraction": 1.0}}
         job.pop("error", None)
     except Cancelled:
+        _drop_surface(job_dir(job_id))
         job |= {"status": "cancelled", "message": "Cancelled."}
     except Exception as exc:  # noqa: BLE001 - reported to the user
         logger.exception("Job %s failed", job_id)
@@ -153,6 +154,12 @@ def run(job_id: str) -> None:
         _remove(job_id)
     else:
         persist(job_id)
+
+
+def _drop_surface(out: Path) -> None:
+    """Free gigabytes: it can be composed again from the block cache in seconds."""
+    for name in ("surface_i16le.bin", "vegetation_u8.bin", "surface_meta.json"):
+        (out / name).unlink(missing_ok=True)
 
 
 def _execute(job_id: str, job: dict, cancelled: threading.Event) -> None:
@@ -205,9 +212,7 @@ def _execute(job_id: str, job: dict, cancelled: threading.Event) -> None:
         meta = compute_coverage(engine, artifact, request, out, cancel=cancelled, progress=compute)
         preview = write_preview(open_coverage(job_id, finished=False), out / "preview.bin")
         job["coverage"] = meta | {"preview": preview}
-    # The surface can be composed again from the block cache in seconds.
-    for name in ("surface_i16le.bin", "vegetation_u8.bin", "surface_meta.json"):
-        (out / name).unlink(missing_ok=True)
+    _drop_surface(out)
     job["timing_s"] = {"surface": round(surface_s, 2), "total": round(time.perf_counter() - started, 2)}
     logger.info("Job %s (%s) finished: %s", job_id, job["kind"], job["timing_s"])
 

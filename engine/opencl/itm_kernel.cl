@@ -856,20 +856,21 @@ static int all_below(private const ray_t* r, __global const short* top, int top_
     return z - z0 < (qc * s + t) * s - fabs(t + 2.0f * qc * s) * reach - 0.02f;
 }
 
-/* Sample that forms the horizon seen from one end of the ray, as a distance in
- * samples from that end; 0 if the other end is in sight. Of equals it returns
- * the one nearest to the TX. */
-static int ray_horizon(private const ray_t* r, private const peaks_t* p, int from_rx,
-                       float z0, float qc, float t)
+/* Sample that forms the horizon seen from one end of a stretch of the ray (np
+ * segments from sample base), as a distance in samples from that end; 0 if the
+ * other end is in sight. Only distances k0..stop-1 are looked at. Of equals it
+ * returns the one nearest to the TX. */
+static int ray_horizon(private const ray_t* r, private const peaks_t* p, int base, int np,
+                       int k0, int stop, int from_rx, float z0, float qc, float t)
 {
-    int np = r->np, k = 1, found = 0;
+    int k = k0, found = 0;
     float xi = (float)r->xi;
     long dc = from_rx ? -r->dc : r->dc, dr = from_rx ? -r->dr : r->dr;
-    while (k < np) {
-        int n = np - k;
-        if (n >= 2 << FAR_SHIFT && ((k - 1) & ((2 << FAR_SHIFT) - 1)) == 0) {
+    while (k < stop) {
+        int n = stop - k;
+        if (n >= 2 << FAR_SHIFT && ((k - k0) & ((2 << FAR_SHIFT) - 1)) == 0) {
             int m = k + (1 << FAR_SHIFT);
-            if (all_below(r, p->far, p->far_w, FAR_SHIFT, from_rx ? np - m : m,
+            if (all_below(r, p->far, p->far_w, FAR_SHIFT, base + (from_rx ? np - m : m),
                           (float)(1 << FAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
                 k += 2 << FAR_SHIFT;
                 continue;
@@ -878,13 +879,13 @@ static int ray_horizon(private const ray_t* r, private const peaks_t* p, int fro
         if (n >= 2 << NEAR_SHIFT) {
             int m = k + (1 << NEAR_SHIFT);
             n = 2 << NEAR_SHIFT;
-            if (all_below(r, p->near, p->near_w, NEAR_SHIFT, from_rx ? np - m : m,
+            if (all_below(r, p->near, p->near_w, NEAR_SHIFT, base + (from_rx ? np - m : m),
                           (float)(1 << NEAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
                 k += n;
                 continue;
             }
         }
-        int i = from_rx ? np - k : k;
+        int i = base + (from_rx ? np - k : k);
         long c = r->c0 + r->dc * (long)i, y = r->r0 + r->dr * (long)i;
         for (int end = k + n; k < end; k++) {
             float z = (float)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
@@ -897,7 +898,9 @@ static int ray_horizon(private const ray_t* r, private const peaks_t* p, int fro
     return found;
 }
 
-static void ray_hzns(private const ray_t* r, private const peaks_t* p, private prop_type* prop)
+/* Also leaves the samples of both horizons in edge[], 0 if there are none. */
+static void ray_hzns(private const ray_t* r, private const peaks_t* p, private prop_type* prop,
+                     private int* edge)
 {
     int np = r->np;
     real_t xi = r->xi;
@@ -910,20 +913,92 @@ static void ray_hzns(private const ray_t* r, private const peaks_t* p, private p
     prop->the[1] = -prop->the[1] - q;
     prop->dl[0] = prop->dist;
     prop->dl[1] = prop->dist;
+    edge[0] = edge[1] = 0;
     if (np < 2) return;
 
-    int i0 = ray_horizon(r, p, 0, (float)za, (float)qc, (float)prop->the[0]);
+    int i0 = ray_horizon(r, p, 0, np, 1, np, 0, (float)za, (float)qc, (float)prop->the[0]);
     if (!i0) return;
     real_t s = (real_t)i0 * xi;
     prop->the[0] = ((real_t)ray_z(r, i0) - za) / s - qc * s;
     prop->dl[0] = s;
     /* Outwards from the RX: the steepest obstacle is usually close. */
-    int i1 = ray_horizon(r, p, 1, (float)zb, (float)qc, (float)prop->the[1]);
+    int i1 = ray_horizon(r, p, 0, np, 1, np, 1, (float)zb, (float)qc, (float)prop->the[1]);
     if (i1) {
         s = (real_t)i1 * xi;
         prop->the[1] = ((real_t)ray_z(r, np - i1) - zb) / s - qc * s;
         prop->dl[1] = s;
+        edge[0] = i0;
+        edge[1] = np - i1;
     }
+}
+
+/* ---- ridges between the two horizons (rough terrain option) ----
+ *
+ * ITM only knows the first and the last ridge of a path. The ones in between
+ * are found with a string stretched over the terrain, as in the cascaded
+ * method of ITU-R P.526 (section 4.4): string points within 250 m belong to
+ * the same ridge. Each ridge is a knife edge, and ITM gets half the difference
+ * between all of them and just the two it uses, so a path without ridges in
+ * between keeps its level exactly.
+ *
+ * Half, because ITM already bends the whole angle at both of its ridges. It is
+ * what fits a wave solution (parabolic equation) over 479 real profiles of the
+ * Sierra de Madrid: on paths with ridges in between, ITM alone is 11 dB short,
+ * with all of the difference 11 dB over, and with half of it unbiased. In the
+ * Picos de Europa, not used for the fit, the error also drops (20 to 16 dB). */
+#define RIDGE_WEIGHT 0.5f
+#define MAX_RIDGES 16
+#define RIDGE_GAP_M 250.0f
+
+/* Elevation angle from one point to another d metres away. */
+static float rise(float z0, float z1, float d, float qc) { return (z1 - z0) / d - qc * d; }
+
+/* Loss over n points, the first and last of which are the antennas. */
+static float edges_loss(private const float* x, private const float* z, int n, float qc, float wavelength)
+{
+    float loss = 0.0f, cn = 0.0f;   /* cn: 10 log10(Pa / Pb), P.526 eq. 46 to 48 */
+    for (int i = 1; i < n - 1; i++) {
+        float a = x[i] - x[i-1], b = x[i+1] - x[i];
+        float bend = -rise(z[i], z[i-1], a, qc) - rise(z[i], z[i+1], b, qc);
+        float v = bend * sqrt(2.0f * a * b / (wavelength * (a + b)));
+        if (v > -0.78f)
+            loss += 6.9f + 20.0f * log10(sqrt((v - 0.1f) * (v - 0.1f) + 1.0f) + v - 0.1f);
+        cn += log10(b / (a + b));
+    }
+    cn += log10((x[n-1] - x[0]) / (x[n-1] - x[n-2]));
+    return loss - 10.0f * cn;
+}
+
+/* dB that the ridges between samples first and last add. */
+static float ridge_loss(private const ray_t* r, private const peaks_t* p, private const prop_type* prop,
+                        int first, int last)
+{
+    float x[MAX_RIDGES + 2], z[MAX_RIDGES + 2];
+    float xi = (float)r->xi, qc = 0.5f * (float)prop->gme, wavelength = 6.2831853f / (float)prop->wn;
+    int gap = (int)ceil(RIDGE_GAP_M / xi), cur = first, n = 1;
+    float zl = (float)ray_z(r, last);
+    x[0] = 0.0f;
+    z[0] = (float)ray_z(r, 0) + (float)prop->hg[0];
+    x[n] = (float)first * xi;
+    z[n++] = (float)ray_z(r, first);
+    while (n < MAX_RIDGES && last - cur > 2 * gap) {
+        float z0 = z[n-1];
+        int f = ray_horizon(r, p, cur, last - cur, gap, last - cur - gap + 1, 0, z0, qc,
+                            rise(z0, zl, (float)(last - cur) * xi, qc));
+        if (!f) break;
+        cur += f;
+        x[n] = (float)cur * xi;
+        z[n++] = (float)ray_z(r, cur);
+    }
+    if (n == 2) return 0.0f;
+    x[n] = (float)last * xi;
+    z[n++] = zl;
+    x[n] = (float)r->np * xi;
+    z[n++] = (float)ray_z(r, r->np) + (float)prop->hg[1];
+    float all = edges_loss(x, z, n, qc, wavelength);
+    x[2] = x[n-2]; z[2] = z[n-2];
+    x[3] = x[n-1]; z[3] = z[n-1];
+    return RIDGE_WEIGHT * (all - edges_loss(x, z, 4, qc, wavelength));
 }
 
 static void ray_z1sq1(private const ray_t* r, real_t x1, real_t x2,
@@ -990,12 +1065,12 @@ static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
 }
 
 static void ray_qlrpfl(private const ray_t* r, private const peaks_t* peaks, private prop_type* prop,
-                       private propa_type* propa, private itm_state* st)
+                       private propa_type* propa, private itm_state* st, int rough)
 {
-    int j;
+    int j, edge[2];
     real_t xl[2], q, za, zb, temp;
     prop->dist = (real_t)r->np * r->xi;
-    ray_hzns(r, peaks, prop);
+    ray_hzns(r, peaks, prop, edge);
     for (j = 0; j < 2; j++)
         xl[j] = rmin((real_t)15.0 * prop->hg[j], (real_t)0.1 * prop->dl[j]);
     xl[1] = prop->dist - xl[1];
@@ -1028,6 +1103,15 @@ static void ray_qlrpfl(private const ray_t* r, private const peaks_t* peaks, pri
     }
     prop->mdp = -1;
     lrprop((real_t)0.0, prop, propa, st);
+    if (rough && edge[1] > edge[0]) {
+        real_t extra = (real_t)ridge_loss(r, peaks, prop, edge[0], edge[1]);
+        if (extra != (real_t)0.0) {
+            /* what the air scatters does not care about ridges */
+            q = ascat((real_t)0.0, prop, propa, st);
+            q = ascat(prop->dist, prop, propa, st);
+            prop->aref = rmax((real_t)0.0, rmin(prop->aref + extra, rmax(prop->aref, q)));
+        }
+    }
 }
 
 /* The tables of peaks_t, one work-item per block. */
@@ -1067,7 +1151,7 @@ __kernel void itm_stream_kernel(
     real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
     real_t frq_mhz, int radio_climate, int pol, real_t zc, real_t zr,
     real_t link_const, real_t rx_sensitivity_dbm,
-    int tile_x0, int tile_y0, int tile_w, int row_start, int step, long radius2,
+    int tile_x0, int tile_y0, int tile_w, int row_start, int step, long radius2, int rough,
     __global short* out_signal, __global uchar* out_mask,
     __global volatile int* err_counts)
 {
@@ -1106,7 +1190,7 @@ __kernel void itm_stream_kernel(
     real_t zsys = ray_mean(&ray, ja - 3, imin(jb - 3, ray.np));
 
     qlrps(frq_mhz, zsys, eno_ns_surfref, pol, eps_dielect, sgm_conductivity, &prop);
-    ray_qlrpfl(&ray, &peaks, &prop, &propa, &st);
+    ray_qlrpfl(&ray, &peaks, &prop, &propa, &st, rough);
     real_t loss = avar(zr, (real_t)0.0, zc, &prop, &propv)
         + (real_t)32.45 + (real_t)20.0 * log10(frq_mhz)
         + (real_t)20.0 * log10(prop.dist / (real_t)1000.0);

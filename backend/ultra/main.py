@@ -52,6 +52,9 @@ class UltraJobRequest(Point):
     confidence: float = Field(0.95, gt=0, le=1)
     reliability: float = Field(0.95, gt=0, le=1)
     surface_mode: SurfaceMode = "lod_dtm_plus_buildings"
+    # Ridges between the first and the last, and scattering on slopes. Slower,
+    # needs a GPU; the search for sites ignores it.
+    rough_terrain: bool = False
 
 
 class BestSiteRequest(UltraJobRequest):

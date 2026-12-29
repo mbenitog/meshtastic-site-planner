@@ -9,6 +9,7 @@ export interface UltraSite {
     jobId: string;
     bounds: CoverageResult['bounds'];
     surfaceMode: string;
+    roughTerrain?: boolean;
     sourceCounts: Record<string, number>;
 }
 
@@ -62,6 +63,8 @@ export interface SplatParams {
         ultra_surface_mode: UltraSurfaceMode;
         /** Added to every level the ultra backend predicts, dB. */
         ultra_calibration_db: number;
+        /** Count middle ridges and what mountain slopes scatter. */
+        ultra_rough_terrain: boolean;
     };
     display: {
         color_scale: string;

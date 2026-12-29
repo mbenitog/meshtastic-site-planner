@@ -22,6 +22,7 @@ static int64_t ray_step(int delta, int segs) {
 int main(int argc, char **argv) {
     UltraParams params;
     if (!ultra_parse(argc, argv, &params)) return 2;
+    if (params.rough) { fprintf(stderr, "--rough needs a GPU\n"); return 2; }
     const int16_t *surface = ultra_map_surface(params);
     if (!surface) return 1;
 

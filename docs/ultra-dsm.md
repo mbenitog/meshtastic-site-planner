@@ -59,6 +59,18 @@ Jobs run one at a time.
 - With trees enabled, canopy is an obstacle, a mast stands in a 10 m clearing,
   and a receiver under trees loses up to 30 dB more depending on their height
   (ITU-R P.833, assuming arrival at about 15 degrees). This is an estimate.
+- `rough_terrain` (GPU only, experimental) adds what the vertical cut between the
+  node and a cell leaves out, or ITM ignores:
+  - Ridges between the first and the last one (ITU-R P.526 string analysis),
+    weighted to match a parabolic equation solution over real profiles.
+  - Diffuse scattering on slopes the node lights up, within 10 km of each cell
+    (`scatter.py`, `scatter.cl`), with the coefficient measured at 900 MHz on
+    wooded slopes: -21.1 dB, +-2.9 (Driessen, IEEE JSAC 18-3, 2000). Bare rock
+    or meadows may differ. It is worked out on a 40 m grid (80 m for ranges over
+    50 km), so it does not see streets or single buildings.
+
+  It has not been checked against field measurements. The search for sites
+  ignores it.
 - The CPU and GPU runners agree within 1 dB in 99.9 % of cells. SPLAT!'s ITM
   code keeps state in static variables; `itwom_threadsafe.cpp` makes them
   per-thread, without which multi-threaded results are wrong.

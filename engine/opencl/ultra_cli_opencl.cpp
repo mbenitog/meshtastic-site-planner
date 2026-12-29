@@ -287,11 +287,83 @@ static double qerfi(double q) {
     return x < 0.0 ? -v : v;
 }
 
+/* --scatter: see scatter.cl and backend/ultra/scatter.py. Grids are raw float32
+ * files, and the result one more of the same size as --ground. */
+static int run_scatter(int argc, char **argv, const DevicePick &pick) {
+    bool ok = true;
+    int w = (int)arg_req(argc, argv, "--width", &ok), h = (int)arg_req(argc, argv, "--height", &ok);
+    int per = (int)arg_req(argc, argv, "--per", &ok);
+    const char *names[4] = {"--ground", "--direct", "--patches", "--kernel"};
+    std::string in[4];
+    for (int i = 0; i < 4; i++) {
+        const char *path = arg_s(argc, argv, names[i]);
+        in[i] = !path ? "" : i < 3 ? read_file(path) : path;
+        if (in[i].empty()) { fprintf(stderr, "cannot read %s\n", names[i]); return 2; }
+    }
+    const char *out_path = arg_s(argc, argv, "--out");
+    size_t bytes = (size_t)w * h * 4;
+    if (!ok || !out_path || w <= 0 || h <= 0 || per <= 0) return 2;
+    int pw = (w + per - 1) / per, ph = (h + per - 1) / per;
+    if (in[0].size() != bytes || in[1].size() != bytes || in[2].size() != (size_t)pw * ph * 16) {
+        fprintf(stderr, "grids of the wrong size\n");
+        return 2;
+    }
+    cl_int e;
+    cl_context_properties props[] = {CL_CONTEXT_PLATFORM, (cl_context_properties)pick.platform, 0};
+    cl_context ctx = clCreateContext(props, 1, &pick.device, NULL, NULL, &e);
+    CL_CHECK(e);
+    cl_command_queue q = clCreateCommandQueue(ctx, pick.device, 0, &e);
+    CL_CHECK(e);
+    cl_program prog = build_program(ctx, pick, in[3].c_str(), "");
+    if (!prog) return 1;
+    cl_kernel k = clCreateKernel(prog, "scatter", &e);
+    CL_CHECK(e);
+    cl_mem m[3], d_out;
+    for (int i = 0; i < 3; i++) {
+        m[i] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, in[i].size(), &in[i][0], &e);
+        CL_CHECK(e);
+    }
+    d_out = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, bytes, NULL, &e);
+    CL_CHECK(e);
+    cl_uint a = 0;
+    auto arg = [&](size_t size, const void *v) { CL_CHECK(clSetKernelArg(k, a++, size, v)); };
+    auto arg_i = [&](int v) { arg(sizeof(v), &v); };
+    arg(sizeof(cl_mem), &m[0]); arg(sizeof(cl_mem), &m[1]); arg_i(w); arg_i(h);
+    arg(sizeof(cl_mem), &m[2]); arg_i(pw); arg_i(ph); arg_i(per);
+    for (const char *name : {"--cell-m", "--rx-height-m", "--wavelength-m", "--curvature", "--reach-m", "--floor-mw"}) {
+        float v = (float)arg_req(argc, argv, name, &ok);
+        arg(sizeof(v), &v);
+    }
+    if (!ok) return 2;
+    cl_uint row_arg = a++;
+    arg(sizeof(d_out), &d_out);
+    /* In slices of about 0.1 s, like the tiles. */
+    for (int r = 0, rows = 4; r < h;) {
+        int slice = std::min(rows, h - r);
+        size_t global[2] = {(size_t)w, (size_t)slice};
+        CL_CHECK(clSetKernelArg(k, row_arg, sizeof(int), &r));
+        auto t0 = std::chrono::steady_clock::now();
+        CL_CHECK(clEnqueueNDRangeKernel(q, k, 2, NULL, global, NULL, 0, NULL, NULL));
+        CL_CHECK(clFinish(q));
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        r += slice;
+        rows = std::max(1, (int)(slice * std::max(0.5, std::min(4.0, 0.1 / std::max(dt, 1e-4)))));
+    }
+    std::vector<float> out((size_t)w * h);
+    CL_CHECK(clEnqueueReadBuffer(q, d_out, CL_TRUE, 0, bytes, out.data(), 0, NULL, NULL));
+    return ultra_write(out_path, out.data(), bytes) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *env_plat = getenv("ULTRA_OPENCL_PLATFORM"), *env_dev = getenv("ULTRA_OPENCL_DEVICE");
     int forced_plat = (int)arg_f(argc, argv, "--platform", env_plat ? atoi(env_plat) : -1);
     int forced_dev = (int)arg_f(argc, argv, "--device", env_dev ? atoi(env_dev) : -1);
     if (arg_flag(argc, argv, "--probe")) return probe_devices(forced_plat, forced_dev);
+    if (arg_flag(argc, argv, "--scatter")) {
+        DevicePick pick;
+        if (pick_device(forced_plat, forced_dev, &pick) != 0) return 1;
+        return run_scatter(argc, argv, pick);
+    }
 
     UltraParams params;
     if (!ultra_parse(argc, argv, &params)) return 2;
@@ -435,7 +507,7 @@ int main(int argc, char **argv) {
         arg_r(p.link_const); arg_r(p.rx_sensitivity);
         arg_i(t.x0 - ox); arg_i(t.y0 - oy); arg_i(t.w);
         cl_uint row_arg = a;
-        arg_i(0); arg_i(t.step); arg(sizeof(radius2), &radius2);
+        arg_i(0); arg_i(t.step); arg(sizeof(radius2), &radius2); arg_i(p.rough);
         arg(sizeof(d_sig), &d_sig); arg(sizeof(d_mask), &d_mask); arg(sizeof(d_err), &d_err);
 
         /* Submit in row slices of roughly 0.2 s: short enough for the display

@@ -19,8 +19,9 @@ from typing import Callable
 import numpy as np
 
 from .artifacts import SurfaceArtifact, write_json
-from .engine import NO_SIGNAL, Engine, Tile, run_work, runner_args
+from .engine import NO_SIGNAL, Engine, EngineError, Tile, run_work, runner_args
 from .geo import to_xy
+from .scatter import ScatterGrid
 from .signalfile import SignalReader, SignalWriter, open_signal, write_index
 
 
@@ -95,7 +96,14 @@ def compute_coverage(
     progress: Callable[[int, int], None],
 ) -> dict:
     """Compute every tile into the signal file. Finished tiles leave a marker, so
-    an interrupted job carries on where it stopped."""
+    an interrupted job carries on where it stopped.
+
+    With ``rough_terrain`` the runner also counts the ridges between the first and
+    the last, and what the slopes scatter is added (scatter.py). For that, a
+    sparse sample of the levels is computed before the tiles."""
+    rough = request.get("rough_terrain", False)
+    if rough and not engine.devices:
+        raise EngineError("The rough terrain option needs a GPU.")
     w, h = artifact.width, artifact.height
     col, row = artifact.cell_of(*to_xy(request["lat"], request["lon"], artifact.crs))
     radius_cells = request["radius_km"] * 1000.0 / artifact.resolution_m
@@ -140,7 +148,31 @@ def compute_coverage(
             done += 1
             progress(done, len(tiles))
 
+    grid = ScatterGrid(artifact, col, row) if rough else None
+    samples = set(grid.tiles()) if grid else set()
+    unsampled = set(samples)
+    scattered: Future = Future()
+
+    def scatter() -> None:
+        try:
+            grid.compute(engine, request, out, cancel)
+            scattered.set_result(None)
+        except BaseException as exc:  # noqa: BLE001 - raised where it is awaited
+            scattered.set_exception(exc)
+
     def handle(worker, tile: Tile) -> None:
+        if tile in samples:
+            prefix = out / f"sample_{tile.name}"
+            worker.run(tile, prefix)
+            raw = prefix.with_name(prefix.name + ".signal_i16le.bin")
+            grid.put(tile, np.fromfile(raw, dtype="<i2").reshape(tile.height, tile.width))
+            raw.unlink()
+            with lock:
+                unsampled.discard(tile)
+                last = not unsampled
+            if last:  # alongside the first tiles
+                threading.Thread(target=scatter, daemon=True).start()
+            return
         prefix = out / f"tile_{tile.name}"
         raw = prefix.with_name(prefix.name + ".signal_i16le.bin")
         errors = worker.run(tile, prefix)
@@ -149,6 +181,9 @@ def compute_coverage(
     def finish(tile: Tile, raw: Path, errors: list[int]) -> None:
         data = np.fromfile(raw, dtype="<i2").reshape(tile.height, tile.width)
         raw.unlink()
+        if grid:
+            scattered.result()
+            grid.add_to(data, tile)
         if canopy is not None:
             attenuate_canopy(data, canopy[tile.y0 : tile.y0 + tile.height, tile.x0 : tile.x0 + tile.width])
         store(tile, data, errors)
@@ -163,8 +198,17 @@ def compute_coverage(
         else:
             pending.append(t)
     # The device goes on with the next tile while the last ones are stored.
+    args = runner_args(artifact, request)
+    if grid and pending:
+        args.append("--rough")
+        pending = [*grid.tiles(), *pending]
     with ThreadPoolExecutor(4) as pool:
-        run_work(engine, runner_args(artifact, request), pending, handle, cancel)
+        try:
+            run_work(engine, args, pending, handle, cancel, cpu_fallback=not rough)
+        except BaseException as exc:
+            if unsampled and not scattered.done():
+                scattered.set_exception(exc)  # nobody else will: do not wait for it
+            raise
     for f in storing:
         f.result()
 
@@ -194,6 +238,7 @@ def compute_coverage(
         "signal_scale": "dbm_x10_i16",
         "no_signal": NO_SIGNAL,
         "surface_mode": artifact.mode,
+        "rough_terrain": rough,
         "source_counts": artifact.source_counts,
         "itm_errnums": [sum(p["errors"][i] for p in parts) for i in range(6)],
         "stats": {

@@ -5,8 +5,9 @@ import pytest
 
 from backend.ultra import engine as eng
 from backend.ultra.artifacts import SurfaceArtifact, build_surface_artifact
-from backend.ultra.coverage import attenuate_canopy, halve, plan_tiles
+from backend.ultra.coverage import Coverage, attenuate_canopy, compute_coverage, halve, plan_tiles
 from backend.ultra.engine import NO_SIGNAL, Engine, EngineError, find_engine, run_work, select_devices
+from backend.ultra.scatter import GAMMA_DB, REACH_M, ScatterGrid
 from backend.ultra.geo import PENINSULA, to_xy
 from backend.ultra.surface import Cancelled, SurfaceBuilder
 
@@ -157,3 +158,116 @@ def test_gpu_matches_cpu_on_long_rough_paths(tmp_path, monkeypatch, split):
     assert (diff <= 1).mean() > 0.995
     # About 0.14 % differ more: rounding tips the model between two of its cases.
     assert (diff <= 10).mean() > 0.998
+
+
+def _gpu():
+    gpu = find_engine()
+    if not gpu.devices:
+        pytest.skip("no OpenCL GPU")
+    return Engine(gpu.binary, gpu.kernel, gpu.devices[-1:])
+
+
+def _surface(tmp_path, ground, res, tx_col, tx_row, lat=40.415, lon=-3.708):
+    """A surface with the node at the given cell."""
+    h, w = ground.shape
+    ground.astype("<i2").tofile(tmp_path / "s.bin")
+    x, y = to_xy(lat, lon, PENINSULA)
+    west, north = x - tx_col * res, y + tx_row * res
+    return SurfaceArtifact(
+        str(tmp_path / "s.bin"), w, h, res, west, north - (h - 1) * res, west + (w - 1) * res, north, {}, [], "dtm_only"
+    )
+
+
+def _cut(gpu, tmp_path, ridges, *extra):
+    """Level 6 km away over a plain with walls at these distances (m: height)."""
+    ground = np.full((21, 2601), 500.0)
+    for at, height in ridges.items():
+        ground[:, 100 + round(at / 2.5)] = 500 + height
+    a = _surface(tmp_path, ground, 2.5, 100, 10)
+    run_work(
+        gpu, [*eng.runner_args(a, _request(40.415, -3.708, 20.0)), *extra], [eng.Tile(2500, 10, 1, 1)],
+        lambda w, t: w.run(t, tmp_path / "t"), threading.Event(), cpu_fallback=False,
+    )  # fmt: skip
+    return np.fromfile(tmp_path / "t.signal_i16le.bin", dtype="<i2")[0] / 10
+
+
+def test_rough_counts_the_ridges_in_between(tmp_path):
+    gpu = _gpu()
+    for same in ({}, {3000: 60}, {1500: 60, 4500: 60}, {1500: 60, 1600: 70, 4500: 60}, {1500: 60, 3000: 20, 4500: 60}):
+        assert _cut(gpu, tmp_path, same) == _cut(gpu, tmp_path, same, "--rough")
+    three = {1500: 60, 3000: 80, 4500: 60}  # the middle one sticks out of the string
+    ridges, wavelength, qc = [(0, 10), (1500, 60), (3000, 80), (4500, 60), (6000, 1.5)], 299.792458 / 869.5, 5.9e-8
+
+    def loss(p):
+        total, c = 0.0, (p[-1][0] - p[0][0]) / (p[-1][0] - p[-2][0])
+        for (x0, z0), (x1, z1), (x2, z2) in zip(p, p[1:], p[2:]):
+            a, b = x1 - x0, x2 - x1
+            v = (z1 - (z0 * b + z2 * a) / (a + b) + qc * a * b) * np.sqrt(2 * (a + b) / (wavelength * a * b))
+            total += 6.9 + 20 * np.log10(np.sqrt((v - 0.1) ** 2 + 1) + v - 0.1)
+            c *= b / (a + b)
+        return total - 10 * np.log10(c)
+
+    expected = (loss(ridges) - loss([ridges[0], ridges[1], ridges[3], ridges[4]])) / 2
+    got = _cut(gpu, tmp_path, three) - _cut(gpu, tmp_path, three, "--rough")
+    assert expected > 5 and abs(got - expected) < 0.5
+
+
+def test_slopes_light_up_a_shadowed_valley(tmp_path):
+    """A wall hides the south of a valley from the node; the hillside to the east
+    sees both. The runner must agree with a plain sum over its patches."""
+    gpu = _gpu()
+    n, tx = 1601, 300  # 4 km a side
+    y, x = np.mgrid[0:n, 0:n]
+    ground = 500 + np.maximum(0, x - 1000) * 0.8
+    ground[(abs(y - 700) < 8) & (x < 900)] = 700
+    a = _surface(tmp_path, ground, 2.5, tx, tx)
+    request = _request(40.415, -3.708, 4.0)
+    grid = ScatterGrid(a, tx, tx)
+    out = {}
+    for rough in (False, True):
+        d = tmp_path / str(rough)
+        d.mkdir()
+        compute_coverage(
+            gpu, a, request | {"rough_terrain": rough}, d, cancel=threading.Event(), progress=lambda *_: None
+        )
+        out[rough] = Coverage.open(d, request).signal.read_level(0).astype(int)
+        assert sorted(p.name for p in d.iterdir()) == ["coverage.meta.json", "signal.bin", "signal_index.npz"]
+    gain = (out[True] - out[False]) / 10
+    assert gain.min() >= 0 and gain[300:600, 300:800].max() < 0.5  # nothing to add in plain sight
+    assert np.median(gain[900:1000, 300:600]) > 10  # behind the wall
+
+    # The same sum by hand.
+    def sample(w, t):
+        w.run(t, tmp_path / "t")
+        grid.put(t, np.fromfile(tmp_path / "t.signal_i16le.bin", dtype="<i2").reshape(t.height, t.width))
+
+    run_work(gpu, [*eng.runner_args(a, request), "--rough"], grid.tiles(), sample, threading.Event())
+    assert (grid.level != NO_SIGNAL).mean() > 0.95
+    grid.compute(gpu, request, tmp_path, threading.Event())
+    level = np.where(grid.level == NO_SIGNAL, 0, 10.0 ** (grid.level / 100.0))
+    coarse, cell, r, c = grid.ground(), grid.cell_m, 60, 28  # the hidden cell
+    z0, total = coarse[r, c] + 1.5, 0.0
+    for j in range(0, grid.height - 4, 4):
+        for i in range(24, grid.width - 4, 4):  # only the slope faces both
+            across = c + (i + 1.5 - c) * (700 / grid.n - r) / (j + 1.5 - r)
+            if j * grid.n < 700 and across * grid.n < 900:
+                continue  # behind the wall
+            z, e, s = coarse[j : j + 4, i : i + 4].mean(), (i + 1.5 - c) * cell, (j + 1.5 - r) * cell
+            if (i + 4) * grid.n <= 1000 or not e * e + s * s < REACH_M**2:
+                continue
+            slope = (coarse[j, min(i + 5, grid.width - 1)] - coarse[j, i - 3]) / (cell * (min(i + 5, grid.width - 1) - i + 3))
+            normal = np.array([-slope, 0, 1]) / np.hypot(slope, 1)
+            to_tx = np.array([(tx / grid.n - 0.5 - i - 1.5) * cell, (tx / grid.n - 0.5 - j - 1.5) * cell, 510 - z])
+            to_rx = np.array([-e, -s, z0 - z])
+            if normal @ to_rx <= 0:
+                continue
+            area = (4 * cell) ** 2 * np.hypot(slope, 1)
+            power = level[j : j + 4, i : i + 4].mean() * 10 ** (GAMMA_DB / 10)
+            total += power * max(0, normal @ to_tx) / np.linalg.norm(to_tx) * area / (4 * np.pi * (e * e + s * s))
+    assert abs(10 * np.log10(grid.power[r, c] / total)) < 1
+
+
+def test_rough_needs_a_gpu(tmp_path, fake_ign):
+    a, request = _artifact(tmp_path, fake_ign), _request(40.41, -3.71, 0.3) | {"rough_terrain": True}
+    with pytest.raises(EngineError, match="GPU"):
+        compute_coverage(eng._find_cpu(), a, request, tmp_path, cancel=threading.Event(), progress=lambda *_: None)

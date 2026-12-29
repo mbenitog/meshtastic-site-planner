@@ -59,6 +59,7 @@ def load_all() -> None:
             continue
         if job["status"] in ACTIVE:
             job |= {"status": "failed", "error": "The server stopped while this job was running."}
+        job["request"].setdefault("rough_terrain", False)  # older than the option
         jobs[path.parent.name] = job
 
 

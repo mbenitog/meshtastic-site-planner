@@ -176,7 +176,7 @@ function buildSitePopup(site: Site): HTMLElement {
     <div class="mt-popup-row"><span>Plot radius</span><span>${site.params.simulation.simulation_extent} km</span></div>
     <div class="mt-popup-row"><span>Coverage (≥ ${s.thresholdDbm} dBm)</span><span>${km2} km²</span></div>
     <div class="mt-popup-row"><span>Max usable range</span><span>${s.maxRangeKm.toFixed(1)} km</span></div>
-    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.ultra ? `<div class="mt-popup-row"><span>Surface</span><span>${esc(surfaceLabel(site.ultra.surfaceMode))}</span></div><div class="mt-popup-row"><span>Height data</span><span>${formatSourceCounts(site.ultra.sourceCounts)}</span></div>` : ''}
+    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.ultra ? `<div class="mt-popup-row"><span>Surface</span><span>${esc(surfaceLabel(site.ultra.surfaceMode))}${site.ultra.roughTerrain ? ' + rough terrain' : ''}</span></div><div class="mt-popup-row"><span>Height data</span><span>${formatSourceCounts(site.ultra.sourceCounts)}</span></div>` : ''}
     <div class="mt-popup-export">
       <span>Export</span>
       <button type="button" data-fmt="geojson">GeoJSON</button>
@@ -257,6 +257,7 @@ function defaultParams(): SplatParams {
       ultra_backend: false,
       ultra_backend_url: defaultUltraBackendUrl(),
       ultra_surface_mode: 'lod_dtm_plus_buildings',
+      ultra_rough_terrain: false,
       ultra_calibration_db: 0,
     },
     display: { color_scale: 'plasma', min_dbm: -127.0, max_dbm: -80.0, overlay_transparency: 50 },

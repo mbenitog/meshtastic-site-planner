@@ -20,7 +20,7 @@ RUN apt-get update \
 WORKDIR /src
 COPY engine/native engine/native
 COPY engine/opencl/ultra_cli_opencl.cpp engine/opencl/ultra_cli_opencl.cpp
-COPY engine/opencl/itm_kernel.cl engine/opencl/itm_kernel.cl
+COPY engine/opencl/itm_kernel.cl engine/opencl/scatter.cl engine/opencl/
 COPY splat/itwom3.0.cpp splat/itwom3.0.cpp
 
 # Build CPU binary
@@ -35,7 +35,7 @@ RUN g++ -O2 -std=gnu++11 -w \
 
 # Install OpenCL kernel
 RUN mkdir -p /usr/local/share/ultra \
-  && cp engine/opencl/itm_kernel.cl /usr/local/share/ultra/itm_kernel.cl
+  && cp engine/opencl/itm_kernel.cl engine/opencl/scatter.cl /usr/local/share/ultra/
 
 FROM python:3.12-slim
 RUN apt-get update \
@@ -48,7 +48,7 @@ RUN pip install --no-cache-dir -r backend/requirements-ultra.txt
 COPY backend backend
 COPY --from=native-build /usr/local/bin/ultra_cli /usr/local/bin/ultra_cli
 COPY --from=native-build /usr/local/bin/ultra_cli_opencl /usr/local/bin/ultra_cli_opencl
-COPY --from=native-build /usr/local/share/ultra/itm_kernel.cl /usr/local/share/ultra/itm_kernel.cl
+COPY --from=native-build /usr/local/share/ultra/ /usr/local/share/ultra/
 
 ENV ULTRA_ENGINE=auto
 ENV ULTRA_CLI=/usr/local/bin/ultra_cli

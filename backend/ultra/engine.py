@@ -174,6 +174,17 @@ def runner_args(artifact: SurfaceArtifact, request: dict) -> list[str]:
     return [part for key, value in args.items() for part in (f"--{key}", str(value))]
 
 
+def device_env(device: Device) -> dict[str, str]:
+    """Environment that makes a runner use this device and cache its programs."""
+    cache = Path(os.environ.get("ULTRA_CL_CACHE_DIR") or Path(".cache/opencl").resolve())
+    cache.mkdir(parents=True, exist_ok=True)
+    return {
+        "ULTRA_OPENCL_PLATFORM": str(device.platform),
+        "ULTRA_OPENCL_DEVICE": str(device.device),
+        "ULTRA_CL_CACHE_DIR": str(cache),
+    }
+
+
 class _Worker:
     """One ``--serve`` runner process."""
 
@@ -182,9 +193,7 @@ class _Worker:
         cmd = [str(engine.binary), *args, "--serve"]
         if device:
             cmd += ["--kernel", str(engine.kernel)]
-            env |= {"ULTRA_OPENCL_PLATFORM": str(device.platform), "ULTRA_OPENCL_DEVICE": str(device.device)}
-            cache = Path(env.setdefault("ULTRA_CL_CACHE_DIR", str(Path(".cache/opencl").resolve())))
-            cache.mkdir(parents=True, exist_ok=True)
+            env |= device_env(device)
         self.cancel = cancel
         self.stderr: deque[str] = deque(maxlen=20)
         self.buffer = b""
@@ -251,10 +260,12 @@ def run_work(
     items: Iterable,
     handle: Callable[[_Worker, object], None],
     cancel: threading.Event,
+    *,
+    cpu_fallback: bool = True,
 ) -> None:
     """Feed items to one worker per device; ``handle`` runs in that worker's
     thread. An item whose worker dies is retried on a fresh one and finally on
-    the CPU; if that fails too, the whole run fails."""
+    the CPU, unless it cannot do this kind of run; if that fails too, the whole run fails."""
     todo: queue.SimpleQueue = queue.SimpleQueue()
     items = list(items)
     for item in items:
@@ -278,7 +289,7 @@ def run_work(
                     item, attempt = todo.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                fallback = _find_cpu() if device and attempt == MAX_ATTEMPTS - 1 else None
+                fallback = _find_cpu() if cpu_fallback and device and attempt == MAX_ATTEMPTS - 1 else None
                 try:
                     if worker and on_cpu != bool(fallback):
                         worker.close()

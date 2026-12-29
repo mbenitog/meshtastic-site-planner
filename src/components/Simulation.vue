@@ -62,6 +62,17 @@
         <input v-model.number="simulation.ultra_calibration_db" type="number" class="mt-input" id="ultra_calibration_db" min="-60" max="60" step="0.1" />
       </div>
       <div class="col-span-2">
+        <label class="flex cursor-pointer items-center gap-3">
+          <span class="relative inline-flex shrink-0">
+            <input v-model="simulation.ultra_rough_terrain" type="checkbox" class="peer sr-only" id="ultra_rough_terrain" />
+            <span class="block h-5 w-9 rounded-full bg-surface-3 transition-colors peer-checked:bg-primary"></span>
+            <span class="absolute top-0.5 left-0.5 size-4 rounded-full bg-ink transition-transform peer-checked:translate-x-4"></span>
+          </span>
+          <span class="text-sm font-medium text-ink">Rough terrain (experimental)</span>
+        </label>
+        <p class="mt-hint mt-1">For mountains: counts every ridge on the way, and the signal that slopes scatter into the valleys. Needs a GPU.</p>
+      </div>
+      <div class="col-span-2">
       <label for="ultra_backend_url" class="mt-label">Ultra backend URL</label>
       <input v-model="simulation.ultra_backend_url" type="url" class="mt-input" id="ultra_backend_url" :placeholder="defaultUrl" />
       </div>

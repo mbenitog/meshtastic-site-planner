@@ -48,6 +48,7 @@ struct UltraParams {
     double rx_sensitivity;
     long long radius2;      /* squared radius in cells, < 0 = unlimited */
     int threads;
+    bool rough;             /* ridges between the horizons (GPU runner only) */
 };
 
 struct UltraTile {
@@ -107,6 +108,7 @@ static bool ultra_parse(int argc, char **argv, UltraParams *p) {
     p->conf = arg_f(argc, argv, "--conf", 0.95);
     p->rel = arg_f(argc, argv, "--rel", 0.95);
     p->threads = (int)arg_f(argc, argv, "--threads", 0);
+    p->rough = arg_flag(argc, argv, "--rough");
     if (!ok || p->width <= 0 || p->height <= 0 || p->resolution <= 0 || p->freq <= 0 || tx_power <= 0)
         return false;
     double radius_m = arg_f(argc, argv, "--radius-m", -1.0);

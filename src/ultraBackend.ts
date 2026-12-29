@@ -69,6 +69,7 @@ interface UltraJob {
     no_signal: number;
     stats: CoverageStats;
     surface_mode: string;
+    rough_terrain?: boolean;
     source_counts: Record<string, number>;
   };
   result?: { sites: BestSite[] };
@@ -209,6 +210,7 @@ function jobRequest(params: SplatParams) {
     confidence: sim.situation_fraction / 100,
     reliability: sim.time_fraction / 100,
     surface_mode: sim.ultra_surface_mode,
+    rough_terrain: sim.ultra_rough_terrain,
   };
 }
 
@@ -240,6 +242,7 @@ export async function runUltraBackend(params: SplatParams, opts: RunOptions = {}
       jobId: job.job_id,
       bounds: coverage.bounds_wgs84,
       surfaceMode: coverage.surface_mode,
+      roughTerrain: coverage.rough_terrain,
       sourceCounts: coverage.source_counts,
     },
   };

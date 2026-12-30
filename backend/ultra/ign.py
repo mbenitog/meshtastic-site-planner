@@ -81,8 +81,13 @@ def parse_tiff(data: bytes, cells: int) -> np.ndarray:
         arr = np.frombuffer(b"".join(data[o : o + size] for o, size in strips), "<i2")
     except (struct.error, KeyError) as exc:
         raise ValueError(f"damaged TIFF: {exc!r}") from exc
-    if arr.size != cells * cells:
+    rps = tags.get(278, (1, cells))[1]
+    if rps <= 0:
+        raise ValueError(f"invalid RowsPerStrip: {rps}")
+    padded = -(-cells // rps) * rps * cells
+    if not (cells * cells <= arr.size <= padded):
         raise ValueError(f"expected {cells * cells} values, got {arr.size}")
+    arr = arr[: cells * cells]
     # Fill values are far below any real height.
     return np.where(arr > -1000, arr, 0).astype(np.float32).reshape(cells, cells)
 

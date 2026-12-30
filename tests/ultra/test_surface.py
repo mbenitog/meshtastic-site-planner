@@ -44,6 +44,49 @@ def test_parse_tiff_rejects_what_it_did_not_ask_for():
             parse_tiff(bad, cells)
 
 
+def _stripped_tiff(a, rps, pad_rows=0):
+    a = np.asarray(a, dtype="<i2")
+    h, w = a.shape
+    padded = np.vstack([a, np.full((pad_rows, w), 999, dtype="<i2")]) if pad_rows else a
+    strips = [padded[i : i + rps].tobytes() for i in range(0, padded.shape[0], rps)]
+    n = len(strips)
+    ends = 8 + 8 * n
+    offsets = []
+    pos = ends
+    for s in strips:
+        offsets.append(pos)
+        pos += len(s)
+    sizes = [len(s) for s in strips]
+    pixels = b"".join(strips)
+    tags = [
+        (256, 3, 1, w),
+        (257, 3, 1, h),
+        (258, 3, 1, 16),
+        (259, 3, 1, 1),
+        (273, 4, n, 8),
+        (277, 3, 1, 1),
+        (278, 3, 1, rps),
+        (279, 4, n, 8 + 4 * n),
+        (339, 3, 1, 2),
+    ]
+    ifd = struct.pack("<H", len(tags)) + b"".join(struct.pack("<HHII", *t) for t in tags)
+    return (
+        b"II*\0"
+        + struct.pack("<I", ends + len(pixels))
+        + np.array(offsets, "<u4").tobytes()
+        + np.array(sizes, "<u4").tobytes()
+        + pixels
+        + ifd
+    )
+
+
+def test_parse_tiff_ignores_trailing_strip_padding():
+    arr = np.arange(25, dtype=np.float32).reshape(5, 5)
+    assert parse_tiff(_stripped_tiff(arr, rps=4, pad_rows=3), 5).tolist() == arr.tolist()
+    with pytest.raises(ValueError):
+        parse_tiff(_stripped_tiff(arr, rps=4, pad_rows=4), 5)
+
+
 def _client(tmp_path, monkeypatch, handler):
     monkeypatch.setattr(ign.time, "sleep", lambda s: None)
     client = IgnClient(tmp_path)

@@ -3,7 +3,7 @@
 #
 # Two compute backends are built:
 #   - ultra_cli        : CPU (multi-threaded, itwom3.0.cpp)
-#   - ultra_cli_opencl : GPU (OpenCL, every GPU in parallel, FP64)
+#   - ultra_cli_opencl : GPU (OpenCL, every GPU in parallel, FP64/FP32)
 #
 # Engine selection at runtime:
 #   - ULTRA_ENGINE=auto (default): probes OpenCL platforms/devices; if active
@@ -37,10 +37,16 @@ RUN g++ -O2 -std=gnu++11 -w \
 RUN mkdir -p /usr/local/share/ultra \
   && cp engine/opencl/itm_kernel.cl engine/opencl/scatter.cl /usr/local/share/ultra/
 
-FROM python:3.12-slim
-RUN apt-get update \
+FROM python:3.12-slim-bookworm
+# ocl-icd-libopencl1 carga los ICD de NVIDIA/AMD montados desde el host;
+# intel-opencl-icd añade soporte directo para iGPU/dGPU Intel en amd64.
+RUN sed -i 's/^Components: main$/Components: main contrib non-free/' /etc/apt/sources.list.d/debian.sources \
+  && apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
      ocl-icd-libopencl1 \
+  && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+       apt-get install -y --no-install-recommends intel-opencl-icd; \
+     fi \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY backend/requirements-ultra.txt backend/requirements-ultra.txt

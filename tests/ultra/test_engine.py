@@ -6,7 +6,7 @@ import pytest
 from backend.ultra import engine as eng
 from backend.ultra.artifacts import SurfaceArtifact, build_surface_artifact
 from backend.ultra.coverage import Coverage, attenuate_canopy, compute_coverage, halve, plan_tiles
-from backend.ultra.engine import NO_SIGNAL, Engine, EngineError, find_engine, run_work, select_devices
+from backend.ultra.engine import NO_SIGNAL, Engine, EngineError, Tile, find_engine, run_work, select_devices
 from backend.ultra.scatter import GAMMA_DB, REACH_M, ScatterGrid
 from backend.ultra.geo import PENINSULA, to_xy
 from backend.ultra.surface import Cancelled, SurfaceBuilder
@@ -271,3 +271,12 @@ def test_rough_needs_a_gpu(tmp_path, fake_ign):
     a, request = _artifact(tmp_path, fake_ign), _request(40.41, -3.71, 0.3) | {"rough_terrain": True}
     with pytest.raises(EngineError, match="GPU"):
         compute_coverage(eng._find_cpu(), a, request, tmp_path, cancel=threading.Event(), progress=lambda *_: None)
+
+
+def test_scatter_reaches_cells_in_deep_shadow():
+    grid = object.__new__(ScatterGrid)
+    grid.n, grid.width, grid.height = 1, 6, 1
+    grid.power = np.full((1, 6), 1e-13, dtype=np.float32)  # -130 dBm
+    signal = np.array([[-900, -1300, -3800, -3900, -32767, NO_SIGNAL]], dtype="<i2")
+    grid.add_to(signal, Tile(0, 0, 6, 1))
+    assert signal.tolist() == [[-900, -1270, -1300, -1300, -1300, NO_SIGNAL]]

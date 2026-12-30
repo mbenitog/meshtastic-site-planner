@@ -168,7 +168,8 @@ class ScatterGrid:
         rows = self.power[r0] * (1 - fr)[:, None] + self.power[r1] * fr[:, None]
         extra = rows[:, c0] * (1 - fc) + rows[:, c1] * fc
         hit = (signal != NO_SIGNAL) & (extra > 0)
-        level = signal[hit].astype(np.float32)
-        # In this form a level nothing is added to stays exactly as it was.
-        gain = 100.0 * np.log10(1.0 + extra[hit] * 10.0 ** (-level / 100.0))
-        signal[hit] = np.rint(level + gain).astype(np.int16)
+        # Deep shadow goes down to -3276.7 dBm: in this form it underflows to zero
+        # power, where the inverse would overflow.
+        level = signal[hit].astype(np.float64)
+        total = 100.0 * np.log10(10.0 ** (level / 100.0) + extra[hit])
+        signal[hit] = np.clip(np.rint(total), NO_SIGNAL + 1, 32767).astype(np.int16)

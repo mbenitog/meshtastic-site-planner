@@ -5,6 +5,8 @@
  *    app opens offline and online visitors always get the latest index.html.
  *  - Same-origin GET assets (the hashed JS/CSS/wasm/worker, icons): cache-first,
  *    populated on first fetch. Hashed names make stale assets impossible.
+ *  - The ultra backend's API, usually proxied under this same origin, bypasses
+ *    the worker: job state must be live and results are not app assets.
  *  - Cross-origin requests (basemap tiles, SRTM terrain) bypass the worker;
  *    terrain has its own Cache API (terrain-v1) and tiles need the network.
  *
@@ -12,7 +14,7 @@
  * engine, and any already-fetched terrain work offline. Bump CACHE to evict.
  */
 
-const CACHE = 'mt-app-v1';
+const CACHE = 'mt-app-v2';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './favicon.ico'];
 
 self.addEventListener('install', (event) => {
@@ -36,7 +38,9 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
-  if (new URL(req.url).origin !== self.location.origin) return; // tiles/terrain -> network
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // tiles/terrain -> network
+  if (/\/(ultra-api|ultra)\//.test(url.pathname)) return;
 
   if (req.mode === 'navigate') {
     event.respondWith(

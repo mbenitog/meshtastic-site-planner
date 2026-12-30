@@ -7,6 +7,20 @@
 import type { SplatParams } from './types';
 
 export const PARAMS_KEY = 'mt-site-params-v1';
+const ULTRA_OFFERED_KEY = 'mt-ultra-offered-v1';
+
+/** True once per browser: the measured surface is switched on by itself the
+ * first time the server has data for the site, and after that the user's own
+ * choice stands. */
+export function firstUltraOffer(): boolean {
+  try {
+    if (localStorage.getItem(ULTRA_OFFERED_KEY)) return false;
+    localStorage.setItem(ULTRA_OFFERED_KEY, '1');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Merge a persisted blob over the defaults section by section, so a saved

@@ -121,7 +121,7 @@
       </button>
     </div>
     <p v-if="store.highpointMessage" class="mt-hint mt-1">{{ store.highpointMessage }}</p>
-    <p class="mt-hint mt-2">Tip: drag the green pin to fine-tune, or type coordinates above.</p>
+    <p class="mt-hint mt-2">Drag the green pin anywhere on the map, or type coordinates above. Dragging the pin of a finished simulation starts a new position and keeps its coverage.</p>
   </div>
 </template>
 

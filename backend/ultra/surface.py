@@ -1,62 +1,77 @@
+"""RF obstruction surface on a national grid, 2.5 m at best.
+
+Cells are addressed by integer indices ``floor(x / cell)`` of the projected CRS,
+so surfaces of different sites line up cell for cell. The grid is composed block
+by block straight into the destination arrays (a memmap for full jobs), keeping
+memory flat regardless of the radius.
+"""
+
 from __future__ import annotations
 
 import concurrent.futures
+import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 
-from .coverage_json import CoverageApiClient, CoverageGrid, DTM_5M_25830
-from .geo import meter_bbox_around
-from .ign_dsm import ArcGrid, IgnDsmClient
+from .geo import PENINSULA, crs_for, to_latlon, to_xy
+from .ign import BLOCK_CELLS, NATIVE_M, IgnClient
+
+# Whatever the radius, a grid never has more cells per side than this: 7.2 GB of
+# surface, which a single 16 GB GPU holds (smaller ones load it in parts).
+MAX_CELLS = 60001
+# Radius (km) up to which each cell size (m) is used.
+DETAIL = ((50.0, NATIVE_M), (150.0, 5.0))
+MAX_RADIUS_KM = DETAIL[-1][0]
+# Site searches try hundreds of positions on a sparse grid, so they need the
+# whole surface at hand and little detail.
+SEARCH_CELLS = 24001
+SEARCH_DETAIL = (NATIVE_M, 5.0, 10.0, 12.5, 20.0)
+
+
+def resolution_for(radius_m: float, search: bool = False) -> float:
+    if search:
+        return next(r for r in SEARCH_DETAIL if 2 * radius_m / r + 1 <= SEARCH_CELLS)
+    return next((res for km, res in DETAIL if radius_m <= km * 1000.0), DETAIL[-1][1])
 
 
 SurfaceMode = Literal[
     "lod_dtm_plus_buildings",
+    "lod_dtm_plus_surface",
     "dtm_plus_buildings_2_5m",
     "dtm_plus_surface_2_5m",
     "dtm_only",
 ]
+VEGETATION_MODES = {"lod_dtm_plus_surface", "dtm_plus_surface_2_5m"}
+_STRICT = {"dtm_plus_buildings_2_5m", "dtm_plus_surface_2_5m"}
+
+# Per-cell origin codes.
+SRC_DTM, SRC_BUILDINGS, SRC_VEGETATION, SRC_MDS05, SRC_WORLD = 0, 1, 2, 3, 4
 
 
-_MODES_USING_BUILDINGS = {
-    "lod_dtm_plus_buildings",
-    "dtm_plus_buildings_2_5m",
-    "dtm_plus_surface_2_5m",
-}
-_MODES_USING_SURFACE_5M = {
-    "lod_dtm_plus_buildings",
-    "dtm_plus_surface_2_5m",
-}
-_MODES_REQUIRING_BUILDINGS = {
-    "dtm_plus_buildings_2_5m",
-    "dtm_plus_surface_2_5m",
-}
+# A mast in woodland is assumed to stand in a clearing of this radius.
+CLEARING_M = 10.0
+
+
+class Cancelled(Exception):
+    pass
 
 
 @dataclass
 class SurfaceGrid:
     width: int
     height: int
-    min_x: float
-    min_y: float
+    min_x: float  # centre of the west column
+    min_y: float  # centre of the south row
     resolution_m: float
     mode: SurfaceMode
     values: np.ndarray
-    sources: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    crs: str = PENINSULA
+    sources: np.ndarray | None = None
     terrain: np.ndarray | None = None
-    """Per-cell source/origin. Same shape as ``values``. 0 = dtm fallback
-    (DTM 5 m only, no 2.5 m DSM/vegetation sample available).
-    1 = dtm + mdsn_e025 (2.5 m building DSM), 2 = dtm + mdsn_v025
-    (vegetation), 3 = mds05 absolute 5 m surface."""
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.values, np.ndarray):
-            self.values = np.asarray(self.values, dtype=np.float64)
-        if not isinstance(self.sources, np.ndarray):
-            self.sources = np.asarray(self.sources, dtype=np.uint8)
-        if self.terrain is not None and not isinstance(self.terrain, np.ndarray):
-            self.terrain = np.asarray(self.terrain, dtype=np.float32)
+    vegetation: np.ndarray | None = None  # canopy height included in values, uint8 m
+    source_counts: dict[int, int] = field(default_factory=dict)
 
     @property
     def max_x(self) -> float:
@@ -66,89 +81,60 @@ class SurfaceGrid:
     def max_y(self) -> float:
         return self.min_y + (self.height - 1) * self.resolution_m
 
-    @property
-    def min_value(self) -> float:
-        if not self.values.size:
-            return 0.0
-        val = float(np.nanmin(self.values))
-        return 0.0 if (np.isnan(val) or np.isinf(val)) else val
-
-    @property
-    def max_value(self) -> float:
-        if not self.values.size:
-            return 0.0
-        val = float(np.nanmax(self.values))
-        return 0.0 if (np.isnan(val) or np.isinf(val)) else val
-
-
-def _coverage_lookup_filled(
-    grid: CoverageGrid, xs: np.ndarray, ys: np.ndarray
-) -> np.ndarray:
-    """Nearest-cell lookup of a CoverageGrid over a regular target grid.
-
-    Returns a 2D float32 array of shape ``(len(ys), len(xs))``. Missing source
-    cells are filled in by :class:`CoverageGrid`'s precomputed ``_filled``
-    array so this lookup always returns a finite value.
-    """
-    if grid.width <= 0 or grid.height <= 0:
-        return np.zeros((ys.shape[0], xs.shape[0]), dtype=np.float32)
-    cols = np.clip(
-        np.round((xs[None, :] - grid.min_x) / grid.dx).astype(np.int64),
-        0,
-        grid.width - 1,
-    )
-    if grid.max_y >= grid.min_y:
-        rows = np.clip(
-            np.round((grid.max_y - ys[:, None]) / abs(grid.dy)).astype(np.int64),
-            0,
-            grid.height - 1,
-        )
-    else:
-        rows = np.clip(
-            np.round((ys[:, None] - grid.max_y) / abs(grid.dy)).astype(np.int64),
-            0,
-            grid.height - 1,
-        )
-    return np.nan_to_num(grid._filled[rows, cols].astype(np.float32, copy=False), nan=0.0)
-
-
-def _arcgrid_lookup_filled(
-    grid: ArcGrid | None, xs: np.ndarray, ys: np.ndarray
-) -> np.ndarray:
-    """Nearest-cell lookup of an ArcGrid over a regular target grid.
-
-    Returns a 2D float32 array of shape ``(len(ys), len(xs))`` with NaN where
-    the source has no data (missing tile or nodata sentinel). ``grid=None``
-    also yields all-NaN.
-    """
-    if grid is None or grid.ncols <= 0 or grid.nrows <= 0:
-        return np.full((ys.shape[0], xs.shape[0]), np.nan, dtype=np.float32)
-    src = np.asarray(grid.values, dtype=np.float32).reshape(grid.nrows, grid.ncols)
-    if grid.nodata is not None:
-        src = np.where(src == grid.nodata, np.nan, src)
-    cols = np.clip(
-        np.floor((xs[None, :] - grid.xllcorner) / grid.cellsize).astype(np.int64),
-        0,
-        grid.ncols - 1,
-    )
-    north = grid.yllcorner + grid.nrows * grid.cellsize
-    rows = np.clip(
-        np.floor((north - ys[:, None]) / grid.cellsize).astype(np.int64),
-        0,
-        grid.nrows - 1,
-    )
-    return src[rows, cols]
-
 
 class SurfaceBuilder:
-    def __init__(
-        self,
-        *,
-        dsm_client: IgnDsmClient | None = None,
-        coverage_client: CoverageApiClient | None = None,
-    ) -> None:
-        self.dsm = dsm_client or IgnDsmClient()
-        self.coverages = coverage_client or CoverageApiClient()
+    def __init__(self, client: IgnClient | None = None) -> None:
+        self.client = client or IgnClient()
+
+    def compose_block(
+        self, crs: str, bx: int, by: int, mode: SurfaceMode, res: float = NATIVE_M
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """(surface, source codes, bare ground, canopy part of the surface)."""
+        shape = (BLOCK_CELLS, BLOCK_CELLS)
+        dtm = self.client.block("dtm", crs, bx, by, res)
+        ground = dtm if dtm.size else np.zeros(shape, dtype=np.float32)
+        sources = np.zeros(shape, dtype=np.uint8)
+        # IGN reports zero beyond the border as well as at sea.
+        unknown = ground == 0
+        if unknown.any():
+            rows, cols = np.nonzero(unknown)
+            size = BLOCK_CELLS * res
+            lat, lon = to_latlon(bx * size + (cols + 0.5) * res, (by + 1) * size - (rows + 0.5) * res, crs)
+            world = self.client.world_heights(lat, lon)
+            # The IGN rounds to metres: low ground by the sea is also zero.
+            ground[rows, cols] = np.where(world > 5, world, 0)
+            sources[rows, cols] = np.where(ground[rows, cols] > 0, SRC_WORLD, SRC_DTM)
+        abroad = sources == SRC_WORLD
+        if mode == "dtm_only":
+            return ground, sources, ground, None
+
+        buildings = self.client.block("mdsn_e025", crs, bx, by, res)
+        # The service reports zero both for flat ground and for places that were
+        # never surveyed. No buildings is plausible, no vegetation either is not:
+        # only then is the block treated as unmeasured.
+        vegetation = np.zeros((0, 0), dtype=np.float32)
+        if mode in VEGETATION_MODES or not buildings.size:
+            vegetation = self.client.block("mdsn_v025", crs, bx, by, res)
+        if buildings.size or vegetation.size:
+            obstacle = np.zeros(shape, dtype=np.float32)
+            canopy = None
+            sources[~abroad] = SRC_BUILDINGS
+            if buildings.size:
+                np.maximum(obstacle, buildings, out=obstacle)
+            if vegetation.size and mode in VEGETATION_MODES:
+                sources[vegetation > obstacle] = SRC_VEGETATION
+                canopy = np.maximum(vegetation - obstacle, 0.0)
+                np.maximum(obstacle, vegetation, out=obstacle)
+            return ground + obstacle, sources, ground, canopy
+
+        if mode in _STRICT:
+            return ground, sources, ground, None
+        mds05 = self.client.block("mds05", crs, bx, by, res)
+        if not mds05.size:
+            return ground, sources, ground, None
+        sources[~abroad] = SRC_MDS05
+        k = BLOCK_CELLS // mds05.shape[0]
+        return np.maximum(ground, mds05.repeat(k, axis=0).repeat(k, axis=1)), sources, ground, None
 
     def build(
         self,
@@ -156,231 +142,83 @@ class SurfaceBuilder:
         lat: float,
         lon: float,
         radius_m: float,
-        resolution_m: float = 2.5,
         mode: SurfaceMode = "lod_dtm_plus_buildings",
+        resolution: float | None = None,
+        allocate: Callable[[tuple[int, int], str], np.ndarray] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
     ) -> SurfaceGrid:
-        min_x, min_y, max_x, max_y = meter_bbox_around(lat, lon, radius_m)
-        width = int((max_x - min_x) / resolution_m) + 1
-        height = int((max_y - min_y) / resolution_m) + 1
-        cells = width * height
+        """Build the square surface around a point. By default the result keeps
+        decimals plus per-cell sources and bare ground; with ``allocate`` it is
+        written, rounded to metres, into the array ``allocate(shape, dtype)`` returns."""
+        crs = crs_for(lat, lon)
+        res = resolution or resolution_for(radius_m)
+        x, y = to_xy(lat, lon, crs)
+        c0, c1 = math.floor((x - radius_m) / res), math.floor((x + radius_m) / res)
+        r0, r1 = math.floor((y - radius_m) / res), math.floor((y + radius_m) / res)
+        shape = (r1 - r0 + 1, c1 - c0 + 1)
+        if max(shape) > MAX_CELLS + 1:
+            raise ValueError(f"A grid of {shape[1]} x {shape[0]} cells is too large for one GPU.")
+        full = allocate is None
+        values = np.zeros(shape, dtype=np.float32) if full else allocate(shape, "<i2")
+        sources = np.zeros(shape, dtype=np.uint8) if full else None
+        terrain = np.zeros(shape, dtype=np.float32) if full else None
+        canopy = None
+        if mode in VEGETATION_MODES:
+            canopy = np.zeros(shape, dtype=np.uint8) if full else allocate(shape, "u1")
+        counts = np.zeros(5, dtype=np.int64)
+        n = BLOCK_CELLS
 
-        # Decide which optional IGN coverages we actually consume. The
-        # original code fetched surface_5m and buildings unconditionally,
-        # which is wasted work for dtm_only / dtm_plus_buildings_2_5m. We
-        # only fetch what the per-cell branching can use.
-        needs_buildings = mode in _MODES_USING_BUILDINGS
-        needs_surface_5m = mode in _MODES_USING_SURFACE_5M
-        needs_vegetation = mode == "dtm_plus_surface_2_5m"
+        def one(bx: int, by: int) -> np.ndarray:
+            if cancelled():
+                raise Cancelled()
+            surf, src, ground, veg = self.compose_block(crs, bx, by, mode, res)
+            # Overlap of the block with the window; rows run north to south.
+            cl, ch = max(c0, bx * n), min(c1, bx * n + n - 1)
+            rl, rh = max(r0, by * n), min(r1, by * n + n - 1)
+            dst = np.s_[r1 - rh : r1 - rl + 1, cl - c0 : ch - c0 + 1]
+            top = by * n + n - 1
+            part = np.s_[top - rh : top - rl + 1, cl - bx * n : ch - bx * n + 1]
+            if full:
+                values[dst], sources[dst], terrain[dst] = surf[part], src[part], ground[part]
+            else:
+                values[dst] = np.rint(surf[part]).astype(np.int16)
+            if canopy is not None and veg is not None:
+                canopy[dst] = np.clip(np.rint(veg[part]), 0, 255).astype(np.uint8)
+            return np.bincount(src[part].ravel(), minlength=5)
 
-        # Fetch the DTM 5 m ground reference plus any optional coverages in
-        # parallel. Each IGN endpoint is 1-15s on a cold cache, and they are
-        # independent, so we issue them concurrently. DTM is mandatory; the
-        # others are best-effort and tolerate fetch failures.
-        terrain: CoverageGrid | None = None
-        surface_5m: ArcGrid | None = None
-        buildings: ArcGrid | None = None
-        vegetation: ArcGrid | None = None
+        blocks = [(bx, by) for by in range(r0 // n, r1 // n + 1) for bx in range(c0 // n, c1 // n + 1)]
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(self.client.concurrency, len(blocks)))
+        try:
+            futures = [pool.submit(one, bx, by) for bx, by in blocks]
+            for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                counts += fut.result()
+                if progress:
+                    progress(i, len(blocks))
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            futures: dict[concurrent.futures.Future, str] = {}
-            futures[
-                pool.submit(self._try_fetch_dtm, min_x, min_y, max_x, max_y)
-            ] = "dtm"
-            if needs_surface_5m:
-                futures[
-                    pool.submit(
-                        self._try_fetch_arcgrid,
-                        "mds05",
-                        min_x,
-                        min_y,
-                        max_x,
-                        max_y,
-                        tiled=True,
-                    )
-                ] = "mds05"
-            if needs_buildings:
-                futures[
-                    pool.submit(
-                        self._try_fetch_arcgrid,
-                        "mdsn_e025",
-                        min_x,
-                        min_y,
-                        max_x,
-                        max_y,
-                        tiled=True,
-                    )
-                ] = "buildings"
-            if needs_vegetation:
-                futures[
-                    pool.submit(
-                        self._try_fetch_arcgrid,
-                        "mdsn_v025",
-                        min_x,
-                        min_y,
-                        max_x,
-                        max_y,
-                        tiled=True,
-                    )
-                ] = "vegetation"
-
-            for future in concurrent.futures.as_completed(futures):
-                label = futures[future]
-                try:
-                    result = future.result()
-                except Exception:
-                    if label == "dtm":
-                        raise RuntimeError(
-                            "DTM 5 m coverage is required for ultra surface but "
-                            "is not available for this bbox. Move closer to "
-                            "Spanish mainland or choose dtm_only mode if your "
-                            "client supports it."
-                        )
-                    continue
-                if label == "dtm":
-                    terrain = result
-                elif label == "mds05":
-                    surface_5m = result
-                elif label == "buildings":
-                    buildings = result
-                elif label == "vegetation":
-                    vegetation = result
-
-        if terrain is None:
+        if mode in _STRICT and not counts[SRC_BUILDINGS] + counts[SRC_VEGETATION]:
             raise RuntimeError(
-                "DTM 5 m coverage is required for ultra surface but is not "
-                "available for this bbox. Move closer to Spanish mainland or "
-                "choose dtm_only mode if your client supports it."
+                "IGN has no 2.5 m surface data here. Use one of the modes with 5 m fallback instead."
             )
-
-        # In strict 2.5 m modes we require the 2.5 m building layer. If it is
-        # not available the surface build fails because the user explicitly
-        # asked for the highest resolution.
-        if mode in _MODES_REQUIRING_BUILDINGS and buildings is None:
-            raise RuntimeError(
-                "Requested 2.5 m DSM coverage is not available for this bbox. "
-                "Use lod_dtm_plus_buildings or dtm_only, or move closer to a "
-                "city covered by mdsn_e025."
-            )
-
-        # Vectorized surface build. The inner loop used to be a Python
-        # double-for over every (x, y) cell calling sample_nearest four
-        # times each; that was O(width*height*sources) and dominated the
-        # 2.5 m build for 1 km and above. We replace it with a single
-        # numpy meshgrid and four whole-array lookups, which is
-        # O(width*height) numpy-side and completes in ~1 s for 1 km
-        # instead of >60 s.
-        xs = min_x + np.arange(width, dtype=np.float64) * resolution_m
-        ys = max_y - np.arange(height, dtype=np.float64) * resolution_m
-
-        terrain_arr = _coverage_lookup_filled(terrain, xs, ys)
-        del terrain
-
-        building_raw = _arcgrid_lookup_filled(buildings, xs, ys)
-        del buildings
-
-        vegetation_raw = _arcgrid_lookup_filled(vegetation, xs, ys)
-        del vegetation
-
-        surface_5m_raw = _arcgrid_lookup_filled(surface_5m, xs, ys)
-        del surface_5m
-
-        surface_5m_m = np.where(
-            np.isnan(surface_5m_raw),
-            np.float32(np.nan),
-            np.maximum(terrain_arr, surface_5m_raw),
-        )
-        del surface_5m_raw
-
-        if mode == "dtm_only":
-            values_arr = terrain_arr
-            sources_arr = np.zeros(terrain_arr.shape, dtype=np.uint8)
-        else:
-            has_25m = ~np.isnan(building_raw)
-            if mode == "dtm_plus_surface_2_5m":
-                has_25m = has_25m | (~np.isnan(vegetation_raw))
-
-            values_arr = terrain_arr.copy()
-            sources_arr = np.zeros(terrain_arr.shape, dtype=np.uint8)
-
-            # 1. Base layer: 5m surface (MDS05) where 2.5m LiDAR is not available
-            if mode == "lod_dtm_plus_buildings":
-                has_5m = (~has_25m) & (~np.isnan(surface_5m_m))
-                values_arr[has_5m] = surface_5m_m[has_5m]
-                sources_arr[has_5m] = np.uint8(3)
-                del has_5m
-
-            # 2. Priority layer: 2.5m surface layered on top wherever available
-            building_clean = np.where(np.isnan(building_raw), np.float32(0.0), np.maximum(np.float32(0.0), building_raw))
-            vegetation_clean = np.where(np.isnan(vegetation_raw), np.float32(0.0), np.maximum(np.float32(0.0), vegetation_raw))
-            obstruction = np.maximum(building_clean, vegetation_clean)
-
-            values_arr[has_25m] = terrain_arr[has_25m] + obstruction[has_25m]
-
-            src_layer = np.where(
-                obstruction > 0,
-                np.where(vegetation_clean >= building_clean, np.uint8(2), np.uint8(1)),
-                np.uint8(1),
-            )
-            sources_arr[has_25m] = src_layer[has_25m]
-
-            del building_raw, vegetation_raw, building_clean, vegetation_clean, obstruction, src_layer, has_25m, surface_5m_m
-
-        values_arr = np.nan_to_num(values_arr, nan=0.0)
-        terrain_arr = np.nan_to_num(terrain_arr, nan=0.0)
-
+        if canopy is not None:
+            k = int(CLEARING_M / res)
+            tr, tc = r1 - math.floor(y / res), math.floor(x / res) - c0
+            near = np.s_[max(0, tr - k) : tr + k + 1, max(0, tc - k) : tc + k + 1]
+            values[near] -= canopy[near].astype(values.dtype)
+            canopy[near] = 0
         return SurfaceGrid(
-            width=width,
-            height=height,
-            min_x=min_x,
-            min_y=min_y,
-            resolution_m=resolution_m,
+            width=shape[1],
+            height=shape[0],
+            min_x=(c0 + 0.5) * res,
+            min_y=(r0 + 0.5) * res,
+            resolution_m=res,
             mode=mode,
-            values=values_arr,
-            sources=sources_arr,
-            terrain=terrain_arr,
+            values=values,
+            crs=crs,
+            sources=sources,
+            terrain=terrain,
+            vegetation=canopy,
+            source_counts={i: int(c) for i, c in enumerate(counts)},
         )
-
-    def _try_fetch_dtm(
-        self, min_x: float, min_y: float, max_x: float, max_y: float
-    ):
-        try:
-            return self.coverages.fetch_grid_tiled(
-                collection_id=DTM_5M_25830,
-                min_x=min_x,
-                min_y=min_y,
-                max_x=max_x,
-                max_y=max_y,
-            )
-        except Exception as exc:
-            import logging
-            logging.getLogger("uvicorn.error").error("❌ [IGN DTM] Failed to fetch DTM 5m grid: %s", exc)
-            return None
-
-    def _try_fetch_arcgrid(
-        self,
-        coverage_id: str,
-        min_x: float,
-        min_y: float,
-        max_x: float,
-        max_y: float,
-        *,
-        tiled: bool = False,
-    ) -> ArcGrid | None:
-        try:
-            if tiled:
-                return self.dsm.fetch_arcgrid_tiled(
-                    coverage_id=coverage_id,
-                    min_x=min_x,
-                    min_y=min_y,
-                    max_x=max_x,
-                    max_y=max_y,
-                )
-            return self.dsm.fetch_arcgrid(
-                coverage_id=coverage_id,
-                min_x=min_x,
-                min_y=min_y,
-                max_x=max_x,
-                max_y=max_y,
-            )
-        except Exception:
-            return None

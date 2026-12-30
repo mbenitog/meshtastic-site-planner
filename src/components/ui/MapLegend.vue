@@ -15,6 +15,16 @@
       <span>{{ active.min_dbm }} dBm</span>
       <span>{{ active.max_dbm }} dBm</span>
     </div>
+    <div class="mt-2 border-t border-line pt-1.5 text-xs tabular-nums" data-testid="hover-level">
+      <template v-if="store.hover && store.hover.dbm !== null">
+        <span class="text-base font-bold text-ink">{{ store.hover.dbm <= -160 ? '< -160' : store.hover.dbm.toFixed(1) }} dBm</span>
+        <span class="ml-2 font-semibold" :class="margin >= 0 ? 'mt-pos' : 'mt-neg'">
+          {{ margin >= 0 ? `+${margin.toFixed(0)} dB margin` : 'no coverage' }}
+        </span>
+        <div v-if="store.localSites.length > 1" class="max-w-44 truncate text-ink-muted">{{ store.hover.site.params.transmitter.name }}</div>
+      </template>
+      <span v-else class="text-ink-muted">{{ store.hover ? 'Out of range' : 'Move over the map · click for profile' }}</span>
+    </div>
   </div>
 </template>
 
@@ -29,6 +39,10 @@ const active = computed(() => {
   return visible.length ? visible[visible.length - 1].params.display : null;
 });
 
+const margin = computed(() => {
+  const h = store.hover;
+  return h && h.dbm !== null ? h.dbm - h.site.params.receiver.rx_sensitivity : 0;
+});
 const colorbarSrc = computed(() => `${import.meta.env.BASE_URL}colormaps/${active.value?.color_scale}.png`);
 const styleLabel = computed(() => (store.overlayStyle === 'contours' ? 'Contours' : 'Heatmap'));
 </script>

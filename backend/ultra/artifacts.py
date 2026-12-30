@@ -1,25 +1,22 @@
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-import json
-import math
-import struct
+
 import numpy as np
 
-from .geo import utm30_to_latlon
-from .surface import SurfaceGrid
+from .geo import PENINSULA, to_latlon
+from .surface import SRC_BUILDINGS, SRC_DTM, SRC_MDS05, SRC_VEGETATION, SRC_WORLD, SurfaceBuilder, SurfaceGrid, SurfaceMode
 
 
 def sanitize_for_json(data: Any) -> Any:
     """Recursively convert NaN and Infinity floats to None (JSON null)."""
     if isinstance(data, (float, np.floating)):
-        f_val = float(data)
-        if math.isnan(f_val) or math.isinf(f_val):
-            return None
-        return f_val
-    if isinstance(data, (int, np.integer)):
+        return float(data) if math.isfinite(data) else None
+    if isinstance(data, np.integer):
         return int(data)
     if isinstance(data, dict):
         return {k: sanitize_for_json(v) for k, v in data.items()}
@@ -28,19 +25,26 @@ def sanitize_for_json(data: Any) -> Any:
     return data
 
 
+def write_json(path: Path, data: Any) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sanitize_for_json(data), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 SOURCE_LABELS = {
-    0: "dtm_only",
-    1: "dtm_plus_mdsn_e025",
-    2: "dtm_plus_mdsn_v025",
-    3: "dtm_plus_mds05",
+    SRC_DTM: "dtm_only",
+    SRC_BUILDINGS: "dtm_plus_mdsn_e025",
+    SRC_VEGETATION: "dtm_plus_mdsn_v025",
+    SRC_MDS05: "dtm_plus_mds05",
+    SRC_WORLD: "world_30m",
 }
 
 
 @dataclass(frozen=True)
 class SurfaceArtifact:
+    """Projected int16 (metres) surface on disk, row 0 = north."""
+
     path: str
-    meta_path: str
-    sources_path: str
     width: int
     height: int
     resolution_m: float
@@ -48,68 +52,64 @@ class SurfaceArtifact:
     min_y: float
     max_x: float
     max_y: float
-    min_value: float
-    max_value: float
     bounds_wgs84: dict[str, float]
-    corners_wgs84: list[list[float]]
+    corners_wgs84: list[list[float]]  # NW, NE, SE, SW as [lon, lat]
     mode: str
+    crs: str = PENINSULA
     source_counts: dict[str, int] = field(default_factory=dict)
+    vegetation_path: str | None = None  # uint8 canopy height, same grid
+
+    def cell_of(self, x: float, y: float) -> tuple[int, int]:
+        """(col, row) of the cell containing a projected point, clamped."""
+        col = int(round((x - self.min_x) / self.resolution_m))
+        row = int(round((self.max_y - y) / self.resolution_m))
+        return max(0, min(self.width - 1, col)), max(0, min(self.height - 1, row))
 
 
-def write_surface_artifact(grid: SurfaceGrid, out_dir: str | Path) -> SurfaceArtifact:
-    """Write the projected measured surface grid plus a per-cell source mask.
+def load_surface_artifact(out_dir: Path) -> SurfaceArtifact | None:
+    """Reuse a finished surface; the metadata is written last."""
+    meta, data = out_dir / "surface_meta.json", out_dir / "surface_i16le.bin"
+    try:
+        art = SurfaceArtifact(**{**json.loads(meta.read_text(encoding="utf-8")), "path": str(data)})
+        return art if data.stat().st_size == art.width * art.height * 2 else None
+    except (OSError, ValueError, TypeError):
+        return None
 
-    The surface binary stays little-endian int16 meters (consumed by the
-    native ultra_cli). The sources binary is one byte per cell, matching the
-    source-label dictionary in :data:`SOURCE_LABELS`. The metadata JSON
-    embeds per-source counts so the backend can show how much of the grid
-    used 2.5 m detail versus a coarser fallback.
-    """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    surface_path = out / "surface_i16le.bin"
-    sources_path = out / "surface_sources_u8.bin"
-    meta_path = out / "surface_meta.json"
 
-    values_arr = np.asarray(grid.values, dtype=np.float32).reshape(-1)
-    clean_vals = np.nan_to_num(values_arr, nan=0.0)
-    values_i16 = np.clip(np.round(clean_vals), -32768, 32767).astype("<i2")
-    surface_path.write_bytes(values_i16.tobytes())
+def build_surface_artifact(
+    builder: SurfaceBuilder,
+    out_dir: Path,
+    *,
+    lat: float,
+    lon: float,
+    radius_m: float,
+    mode: SurfaceMode,
+    resolution: float | None = None,
+    progress=None,
+    cancelled=lambda: False,
+) -> SurfaceArtifact:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data = out_dir / "surface_i16le.bin"
+    veg = out_dir / "vegetation_u8.bin"
 
-    sources_arr = np.asarray(grid.sources, dtype=np.uint8).reshape(-1) if hasattr(grid.sources, "__len__") and len(grid.sources) > 0 else np.zeros(0, dtype=np.uint8)
-    if sources_arr.size:
-        sources_path.write_bytes(sources_arr.tobytes())
+    def allocate(shape: tuple[int, int], dtype: str) -> np.ndarray:
+        return np.memmap(veg if dtype == "u1" else data, dtype=dtype, mode="w+", shape=shape)
 
-    counts: dict[str, int] = {label: 0 for label in SOURCE_LABELS.values()}
-    if sources_arr.size > 0:
-        unique_vals, unique_counts = np.unique(sources_arr, return_counts=True)
-        for code, cnt in zip(unique_vals, unique_counts):
-            label = SOURCE_LABELS.get(int(code), "unknown")
-            counts[label] = int(cnt)
+    grid = builder.build(
+        lat=lat, lon=lon, radius_m=radius_m, mode=mode, resolution=resolution,
+        allocate=allocate, progress=progress, cancelled=cancelled,
+    )
+    return describe_surface(grid, data, out_dir / "surface_meta.json", veg if grid.vegetation is not None else None)
 
+
+def describe_surface(grid: SurfaceGrid, data: Path, meta: Path, veg: Path | None = None) -> SurfaceArtifact:
+    # Grid coordinates are cell centres; overlays need the outer pixel edges.
     half = grid.resolution_m / 2.0
-    # Grid coordinates are sample centers; overlay/image corners need the
-    # outer pixel edges so the rendered image aligns with the basemap.
-    corners = [
-        utm30_to_latlon(grid.min_x - half, grid.max_y + half),
-        utm30_to_latlon(grid.max_x + half, grid.max_y + half),
-        utm30_to_latlon(grid.max_x + half, grid.min_y - half),
-        utm30_to_latlon(grid.min_x - half, grid.min_y - half),
-    ]
-    lats = [lat for lat, _ in corners]
-    lons = [lon for _, lon in corners]
-
-    min_val = grid.min_value
-    max_val = grid.max_value
-    if min_val is not None and (math.isnan(min_val) or math.isinf(min_val)):
-        min_val = None
-    if max_val is not None and (math.isnan(max_val) or math.isinf(max_val)):
-        max_val = None
-
+    w, e, s, n = grid.min_x - half, grid.max_x + half, grid.min_y - half, grid.max_y + half
+    corners = [to_latlon(x, y, grid.crs) for x, y in ((w, n), (e, n), (e, s), (w, s))]
+    lats, lons = [c[0] for c in corners], [c[1] for c in corners]
     artifact = SurfaceArtifact(
-        path=str(surface_path),
-        meta_path=str(meta_path),
-        sources_path=str(sources_path),
+        path=str(data),
         width=grid.width,
         height=grid.height,
         resolution_m=grid.resolution_m,
@@ -117,20 +117,12 @@ def write_surface_artifact(grid: SurfaceGrid, out_dir: str | Path) -> SurfaceArt
         min_y=grid.min_y,
         max_x=grid.max_x,
         max_y=grid.max_y,
-        min_value=min_val,
-        max_value=max_val,
-        bounds_wgs84={
-            "north": max(lats),
-            "south": min(lats),
-            "east": max(lons),
-            "west": min(lons),
-        },
+        bounds_wgs84={"north": max(lats), "south": min(lats), "east": max(lons), "west": min(lons)},
         corners_wgs84=[[lon, lat] for lat, lon in corners],
         mode=grid.mode,
-        source_counts=counts,
+        crs=grid.crs,
+        source_counts={SOURCE_LABELS[k]: v for k, v in grid.source_counts.items()},
+        vegetation_path=str(veg) if veg else None,
     )
-    meta_path.write_text(
-        json.dumps(sanitize_for_json(asdict(artifact)), indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    write_json(meta, asdict(artifact))
     return artifact

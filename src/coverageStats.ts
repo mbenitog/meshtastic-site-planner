@@ -73,3 +73,12 @@ export function coverageStats(
     coveredFraction: computedCells ? coveredCells / computedCells : 0,
   };
 }
+
+/** Level at a point of the grid, dBm; null outside the computed area. */
+export function levelAt(result: CoverageResult, lat: number, lon: number): number | null {
+  const col = Math.floor((lon - result.bounds.west) / result.pixelDegrees);
+  const row = Math.floor((result.bounds.north - lat) / result.pixelDegrees);
+  if (col < 0 || row < 0 || col >= result.width || row >= result.height) return null;
+  const v = result.dbm[row * result.width + col];
+  return Number.isFinite(v) ? v : null;
+}

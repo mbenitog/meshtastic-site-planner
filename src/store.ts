@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 // import { useLocalStorage } from '@vueuse/core';
 import { randanimalSync } from 'randanimal';
 import maplibregl from 'maplibre-gl';
-import { type Site, type SplatParams } from './types.ts';
+import { type Site, type SplatParams, type UltraSite } from './types.ts';
 import { cloneObject, defaultUltraBackendUrl, generateUUID } from './utils.ts';
 import { draftPinElement, sitePinElement, targetPinElement } from './layers.ts';
 import { BASEMAPS, DEFAULT_BASEMAP, applyBasemap, emptyStyle } from './map/styles.ts';
@@ -14,8 +14,9 @@ import { canShareFiles, exportGeoJSON, exportKml, exportPngWorldFile, postCovera
 import type { WasmCoverageEngine } from './engine/WasmCoverageEngine.ts';
 import type { CoverageProgress } from './engine/CoverageEngine.ts';
 import { toEngineParams, type CoverageRequest, METERS_PER_FOOT, MAX_RADIUS_METERS } from './engine/params.ts';
-import { analyzeLink, type LinkAnalysis } from './engine/link.ts';
-import { loadParams, mergeParams, saveParams } from './persist.ts';
+import { analyzeLink, linkColor, type LinkAnalysis } from './engine/link.ts';
+import type { LinkProfilePoint } from './engine/core.ts';
+import { firstUltraOffer, loadParams, mergeParams, saveParams } from './persist.ts';
 import {
   decodeSharedHash,
   decodeSharedQuery,
@@ -24,10 +25,22 @@ import {
   clearSharedHash,
   clearSharedQuery,
 } from './permalink.ts';
-import { coverageStats } from './coverageStats.ts';
+import { coverageStats, levelAt } from './coverageStats.ts';
 import { TerrainService } from './terrain/TerrainService.ts';
-import { cancelUltraJob, runUltraBackend, loadUltraJobResult, probeUltraCoverage, probeUltraElevation, type UltraSurfaceMode, type UltraElevationProbe } from './ultraBackend.ts';
-import type { UltraBackendResult } from './ultraBackend.ts';
+import {
+  deleteUltraJob,
+  fetchUltraProfile,
+  fetchUltraSignal,
+  probeUltraElevation,
+  runUltraBackend,
+  SURFACE_MODES,
+  ultraBaseUrl,
+  ultraExportUrl,
+  ultraTileSource,
+  type MeasurementComparison,
+  type NetworkMode,
+  type UltraElevationProbe,
+} from './ultraBackend.ts';
 
 // Module-level singletons: workers, terrain cache, and map handles outlive
 // store hot-reloads and never need to be reactive.
@@ -49,16 +62,33 @@ let linkEscHandler: ((e: KeyboardEvent) => void) | undefined;
 let linkClickHandler: ((e: maplibregl.MapMouseEvent) => void) | undefined;
 let linkAbort: AbortController | undefined;
 const LINK_LINE_ID = 'mt-p2p-link';
+let linkDot: maplibregl.Marker | undefined;
+let mapClickTimer: ReturnType<typeof setTimeout> | undefined;
+// Level under the mouse.
+let hoverNext: { lat: number; lon: number } | undefined;
+let hoverBusy = false;
+let hoverGone = false;
 // Measure/ruler tool (#15).
 let measureControl: MeasureControl | undefined;
 let measureClickHandler: ((e: maplibregl.MapMouseEvent) => void) | undefined;
 let measureEscHandler: ((e: KeyboardEvent) => void) | undefined;
 let measureA: { lat: number; lon: number } | null = null;
 const MEASURE_SRC = 'mt-measure';
+const NETWORK_ID = 'coverage-network';
+const SURVEY_ID = 'mt-survey';
 
 /** Wrap a longitude into [-180, 180). */
 function wrapLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180;
+}
+
+/** The site heard best at a point; the nearest one if none reaches it. */
+function strongest(levels: { site: Site; dbm: number | null }[], to?: { lat: number; lon: number }) {
+  const heard = levels.filter((l) => l.dbm !== null);
+  if (heard.length) return heard.reduce((a, b) => (b.dbm! > a.dbm! ? b : a));
+  const km = ({ site }: { site: Site }) =>
+    to ? haversineKm(site.params.transmitter.tx_lat, site.params.transmitter.tx_lon, to.lat, to.lon) : 0;
+  return levels.reduce((a, b) => (km(b) < km(a) ? b : a));
 }
 
 /** Great-circle distance in km (for sizing the link's terrain region). */
@@ -102,9 +132,10 @@ function getTerrain(): TerrainService {
 
 /** Map: backend per-cell source labels to short human-readable labels. */
 const SOURCE_LABEL: Record<string, string> = {
-  dtm_plus_mdsn_e025: '2.5 m',
+  dtm_plus_mdsn_e025: 'LiDAR',
   dtm_plus_mdsn_v025: 'veg',
   dtm_plus_mds05: '5 m',
+  world_30m: 'world 30 m',
   dtm_only: 'DTM',
   unknown: '?',
 };
@@ -120,6 +151,10 @@ function formatSourceCounts(counts: Record<string, number>): string {
     parts.push(`${pct}% ${label}`);
   }
   return parts.join(' · ');
+}
+
+function surfaceLabel(mode: string): string {
+  return SURFACE_MODES.find((m) => m.value === mode)?.label ?? mode;
 }
 
 /** Map popup DOM for a simulated site: parameters + georeferenced export
@@ -141,7 +176,7 @@ function buildSitePopup(site: Site): HTMLElement {
     <div class="mt-popup-row"><span>Plot radius</span><span>${site.params.simulation.simulation_extent} km</span></div>
     <div class="mt-popup-row"><span>Coverage (≥ ${s.thresholdDbm} dBm)</span><span>${km2} km²</span></div>
     <div class="mt-popup-row"><span>Max usable range</span><span>${s.maxRangeKm.toFixed(1)} km</span></div>
-    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.surfaceMode ? `<div class="mt-popup-row"><span>Surface mode</span><span>${esc(site.surfaceMode)}</span></div>${site.sourceCounts ? `<div class="mt-popup-row"><span>2.5 m detail</span><span>${formatSourceCounts(site.sourceCounts)}</span></div>` : ''}` : ''}
+    <div class="mt-popup-row"><span>Disk covered</span><span>${Math.round(s.coveredFraction * 100)}%</span></div>${site.ultra ? `<div class="mt-popup-row"><span>Surface</span><span>${esc(surfaceLabel(site.ultra.surfaceMode))}${site.ultra.roughTerrain ? ' + rough terrain' : ''}</span></div><div class="mt-popup-row"><span>Height data</span><span>${formatSourceCounts(site.ultra.sourceCounts)}</span></div>` : ''}
     <div class="mt-popup-export">
       <span>Export</span>
       <button type="button" data-fmt="geojson">GeoJSON</button>
@@ -158,21 +193,12 @@ function buildSitePopup(site: Site): HTMLElement {
       else if (fmt === 'share') void shareGeoJSON(site);
     })
   );
-  if (site.artifacts?.coveragePngUrl) {
-    const row = el.querySelector('.mt-popup-export');
+  if (site.ultra) {
     const link = document.createElement('a');
-    link.href = site.artifacts.coveragePngUrl;
-    link.download = `${site.params.transmitter.name.replace(/[^a-z0-9_-]+/gi, '_')}-ultra-coverage.png`;
-    link.textContent = 'Ultra PNG';
-    row?.appendChild(link);
-  }
-  if (site.artifacts?.coverageWorldUrl) {
-    const row = el.querySelector('.mt-popup-export');
-    const link = document.createElement('a');
-    link.href = site.artifacts.coverageWorldUrl;
-    link.download = `${site.params.transmitter.name.replace(/[^a-z0-9_-]+/gi, '_')}-ultra-coverage.pgw`;
-    link.textContent = 'PGW';
-    row?.appendChild(link);
+    link.href = ultraExportUrl(site.ultra, site.params.display, site.params.receiver.rx_sensitivity);
+    link.textContent = 'Full detail (GIS)';
+    link.title = 'Zip with a georeferenced PNG at the original resolution';
+    el.querySelector('.mt-popup-export')?.appendChild(link);
   }
   return el;
 }
@@ -230,6 +256,9 @@ function defaultParams(): SplatParams {
       high_resolution: true,
       ultra_backend: false,
       ultra_backend_url: defaultUltraBackendUrl(),
+      ultra_surface_mode: 'lod_dtm_plus_buildings',
+      ultra_rough_terrain: false,
+      ultra_calibration_db: 0,
     },
     display: { color_scale: 'plasma', min_dbm: -127.0, max_dbm: -80.0, overlay_transparency: 50 },
   };
@@ -266,7 +295,12 @@ const useStore = defineStore('store', {
       /** Point-to-point link mode (#14). */
       linkTarget: null as { lat: number; lon: number } | null,
       linkAnalysis: null as LinkAnalysis | null,
-      linkAzimuthDeg: 0,
+      /** Node the link starts at. */
+      linkFrom: null as { lat: number; lon: number; name: string } | null,
+      /** The profile comes from the measured surface, buildings included. */
+      linkMeasured: false,
+      /** Best level under the mouse; null when there is nothing to read. */
+      hover: null as { site: Site; dbm: number | null } | null,
       linkState: 'idle' as 'idle' | 'placing' | 'computing' | 'done' | 'error',
       linkError: '' as string,
       /** Find-highpoint (#39) status. */
@@ -282,8 +316,8 @@ const useStore = defineStore('store', {
       /** Measure/ruler tool (#15). */
       measureMode: false,
       measureResult: null as { distanceKm: number; bearingDeg: number } | null,
-      currentUltraJobId: '' as string,
-      lastUltraJobId: '' as string,
+      /** Joint view of all visible ultra sites; 'off' draws them separately. */
+      networkMode: 'off' as NetworkMode,
       /** Real-time elevation probe for the current transmitter position (#Option B). */
       elevationProbe: null as UltraElevationProbe | null,
       elevationProbeLoading: false,
@@ -351,22 +385,10 @@ const useStore = defineStore('store', {
       this.updateMarkerTooltip();
 
       try {
-        const baseUrl = this.splatParams.simulation.ultra_backend_url || defaultUltraBackendUrl();
-        let res: UltraElevationProbe;
-        try {
-          res = await probeUltraElevation(baseUrl, lat, lon, ac.signal);
-        } catch (err: any) {
-          if (ac.signal.aborted) return;
-          console.warn('[Elevation probe] Dedicated route failed, falling back to /coverage/probe:', err?.message);
-          const covProbe = await probeUltraCoverage(baseUrl, lat, lon, 250, ac.signal);
-          if (covProbe.elevation) {
-            res = covProbe.elevation;
-          } else {
-            throw err;
-          }
-        }
+        const res = await probeUltraElevation(ultraBaseUrl(this.splatParams), lat, lon, ac.signal);
         if (ac.signal.aborted) return;
         this.elevationProbe = res;
+        if (res.available && firstUltraOffer()) this.splatParams.simulation.ultra_backend = true;
         lastProbedCoords = { lat, lon };
       } catch (err: any) {
         if (ac.signal.aborted) return;
@@ -493,57 +515,123 @@ const useStore = defineStore('store', {
         linkEscHandler = undefined;
       }
     },
+    /** Level of every visible site at a point (dBm, null = out of its range). */
+    async siteLevels(lat: number, lon: number, signal?: AbortSignal): Promise<{ site: Site; dbm: number | null }[]> {
+      const sites = this.localSites.filter((s: Site) => s.visible !== false) as Site[];
+      const byServer = new Map<string, UltraSite[]>();
+      for (const { ultra } of sites) if (ultra) byServer.set(ultra.baseUrl, [...(byServer.get(ultra.baseUrl) ?? []), ultra]);
+      const levels: Record<string, number | null> = {};
+      await Promise.all(
+        [...byServer.values()].map(async (group) => Object.assign(levels, await fetchUltraSignal(group, lat, lon, signal)))
+      );
+      return sites.map((site) => ({
+        site,
+        dbm: site.ultra ? (levels[site.ultra.jobId] ?? null) : levelAt(site.result, lat, lon),
+      }));
+    },
+    /** Show the level under the mouse. One request at a time: while one is on
+     * its way only the latest position is remembered. */
+    async hoverAt(lat: number, lon: number) {
+      hoverNext = { lat, lon };
+      if (hoverBusy) return;
+      hoverBusy = true;
+      try {
+        while (hoverNext) {
+          const at: { lat: number; lon: number } = hoverNext;
+          hoverNext = undefined;
+          const levels = await this.siteLevels(at.lat, at.lon);
+          if (hoverGone) break;
+          this.hover = levels.length ? strongest(levels) : null;
+        }
+      } catch {
+        this.hover = null; // the server is away or no longer has the result
+      } finally {
+        hoverBusy = false;
+      }
+    },
     /** Set or move the link target, then (re)compute the link. */
     setLinkTarget(lat: number, lon: number) {
       this.linkTarget = { lat, lon };
-      this.drawLink();
       void this.computeLink();
     },
+    /** Profile and level from the node that is heard best at the target. */
     async computeLink() {
-      if (!this.linkTarget) return;
+      const to = this.linkTarget;
+      if (!to) return;
       linkAbort?.abort();
       linkAbort = new AbortController();
       const signal = linkAbort.signal;
       this.linkState = 'computing';
       this.linkError = '';
+      this.linkAnalysis = null;
       try {
-        const request = buildCoverageRequest(this.splatParams);
-        // The engine region is a disk around the TX; widen the radius so it
-        // reaches the target (plus margin), capped at the terrain-data limit.
-        const distKm = haversineKm(request.lat, request.lon, this.linkTarget.lat, this.linkTarget.lon);
-        request.radius = Math.min(MAX_RADIUS_METERS, (distKm * 1.2 + 2) * 1000);
-        request.high_resolution = false; // a single path doesn't need HD pages
-        const params = toEngineParams(request);
-        const target = {
-          lat: this.linkTarget.lat,
-          lon: this.linkTarget.lon,
-          altFeet: this.splatParams.receiver.rx_height / METERS_PER_FOOT,
-        };
-        const link = await (await getEngine()).runLink(params, target, { terrain: getTerrain(), signal });
+        const levels = await this.siteLevels(to.lat, to.lon, signal);
         if (signal.aborted) return;
-        this.linkAzimuthDeg = link.azimuthDeg;
+        // Without any simulation the link starts at the pin being placed.
+        const best = levels.length ? strongest(levels, to) : null;
+        const params: SplatParams = cloneObject(best ? best.site.params : this.splatParams);
+        const { transmitter: tx, receiver: rx } = params;
+        const measured = best ? Boolean(best.site.ultra) : params.simulation.ultra_backend;
+        this.linkFrom = { lat: tx.tx_lat, lon: tx.tx_lon, name: best ? tx.name : 'New position' };
+        this.linkMeasured = measured;
+        this.drawLink();
+
+        let profile: LinkProfilePoint[];
+        let dbm = best?.dbm ?? NaN;
+        if (measured) {
+          const radiusKm = best ? Number(params.simulation.simulation_extent) : undefined;
+          profile = await fetchUltraProfile(params, to, radiusKm, signal);
+          dbm -= rx.rx_gain; // already counted by the server, and again below
+        } else {
+          const request = buildCoverageRequest(params);
+          // The engine region is a disk around the TX; widen the radius so it
+          // reaches the target (plus margin), capped at the terrain-data limit.
+          const distKm = haversineKm(request.lat, request.lon, to.lat, to.lon);
+          request.radius = Math.min(MAX_RADIUS_METERS, (distKm * 1.2 + 2) * 1000);
+          request.high_resolution = false; // a single path doesn't need HD pages
+          const target = { ...to, altFeet: rx.rx_height / METERS_PER_FOOT };
+          const link = await (await getEngine()).runLink(toEngineParams(request), target, { terrain: getTerrain(), signal });
+          ({ profile, dbm } = link);
+        }
+        if (signal.aborted) return;
         this.linkAnalysis = analyzeLink({
-          profile: link.profile,
-          txHeightM: this.splatParams.transmitter.tx_height,
-          rxHeightM: this.splatParams.receiver.rx_height,
-          frequencyMhz: this.splatParams.transmitter.tx_freq,
-          dbm: link.dbm,
-          rxGainDbi: this.splatParams.receiver.rx_gain,
-          rxSensitivityDbm: this.splatParams.receiver.rx_sensitivity,
+          profile,
+          txHeightM: tx.tx_height,
+          rxHeightM: rx.rx_height,
+          frequencyMhz: tx.tx_freq,
+          dbm,
+          rxGainDbi: rx.rx_gain,
+          rxSensitivityDbm: rx.rx_sensitivity,
         });
         this.linkState = 'done';
         this.drawLink(); // recolor the line by viability
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (signal.aborted) return;
         this.linkError = error instanceof Error ? error.message : String(error);
         this.linkState = 'error';
       }
+    },
+    /** Mark a place along the link (0 = node, 1 = target) on the map. */
+    markOnLink(t: number | null) {
+      if (t === null || !map || !this.linkFrom || !this.linkTarget) {
+        linkDot?.remove();
+        return;
+      }
+      const { linkFrom: a, linkTarget: b } = this;
+      if (!linkDot) {
+        const element = document.createElement('div');
+        element.className = 'mt-link-dot';
+        linkDot = new maplibregl.Marker({ element });
+      }
+      linkDot.setLngLat([a.lon + (b.lon - a.lon) * t, a.lat + (b.lat - a.lat) * t]).addTo(map);
     },
     clearLink() {
       linkAbort?.abort();
       this.cancelPlaceTarget();
       this.linkTarget = null;
+      this.linkFrom = null;
       this.linkAnalysis = null;
+      this.markOnLink(null);
       this.linkState = 'idle';
       this.linkError = '';
       targetMarker?.remove();
@@ -553,8 +641,8 @@ const useStore = defineStore('store', {
     },
     /** Draw or update the target marker and the TX->target line. */
     drawLink() {
-      if (!map || !this.linkTarget) return;
-      const tx = this.splatParams.transmitter;
+      if (!map || !this.linkTarget || !this.linkFrom) return;
+      const from = this.linkFrom;
       const tgt = this.linkTarget;
       if (targetMarker) {
         targetMarker.setLngLat([tgt.lon, tgt.lat]);
@@ -568,19 +656,13 @@ const useStore = defineStore('store', {
         });
       }
       const a = this.linkAnalysis;
-      const color = !a
-        ? '#9aa0aa'
-        : a.marginDb >= 0 && a.fresnelClear
-          ? '#67ea94'
-          : a.marginDb >= 0
-            ? '#f5c518'
-            : '#ff5c5c';
+      const color = linkColor(a);
       const geojson = {
         type: 'Feature' as const,
         geometry: {
           type: 'LineString' as const,
           coordinates: [
-            [tx.tx_lon, tx.tx_lat],
+            [from.lon, from.lat],
             [tgt.lon, tgt.lat],
           ],
         },
@@ -795,7 +877,12 @@ const useStore = defineStore('store', {
       if (removed) {
         siteMarkers.get(removed.id)?.remove();
         siteMarkers.delete(removed.id);
-        if (map) this.removeOverlay(removed.id);
+        this.hover = null;
+        if (this.linkTarget) this.clearLink();
+        this.syncOverlays();
+        // Identical runs share one result on the server.
+        const { ultra } = removed;
+        if (ultra && !this.localSites.some((s: Site) => s.ultra?.jobId === ultra.jobId)) deleteUltraJob(ultra);
       }
     },
     /** Show/hide one site's overlay + marker (#61). */
@@ -807,25 +894,12 @@ const useStore = defineStore('store', {
       if (el) el.style.display = site.visible ? '' : 'none';
       this.syncOverlays();
     },
-    /** Remove every layer/source for one site's overlay (either style, single or tiled). */
-    removeOverlay(siteId: string) {
+    /** Remove every coverage layer and source. */
+    removeOverlays() {
       if (!map) return;
-      const prefix = `coverage-${siteId}`;
       const style = map.getStyle();
-      if (style?.layers) {
-        for (const layer of style.layers) {
-          if (layer.id === prefix || layer.id.startsWith(`${prefix}-`)) {
-            if (map.getLayer(layer.id)) map.removeLayer(layer.id);
-          }
-        }
-      }
-      if (style?.sources) {
-        for (const sourceId of Object.keys(style.sources)) {
-          if (sourceId === prefix || sourceId.startsWith(`${prefix}-`)) {
-            if (map.getSource(sourceId)) map.removeSource(sourceId);
-          }
-        }
-      }
+      for (const layer of style.layers) if (layer.id.startsWith('coverage-')) map.removeLayer(layer.id);
+      for (const id of Object.keys(style.sources)) if (id.startsWith('coverage-')) map.removeSource(id);
     },
     /** Switch all overlays between the raster heatmap and vector contours. */
     setOverlayStyle(style: 'heatmap' | 'contours') {
@@ -853,78 +927,98 @@ const useStore = defineStore('store', {
         map.once('idle', () => this.syncOverlays());
         return;
       }
-      this.localSites.forEach((site: Site) => {
-        const id = `coverage-${site.id}`;
-        this.removeOverlay(site.id);
-        if (site.visible === false) return; // hidden via the site-list toggle
-        const opacity = 1 - site.params.display.overlay_transparency / 100;
-        const ultraTiles = site.artifacts?.coverageTiles;
-        const ultraRaster =
-          site.artifacts?.coveragePngUrl && site.artifacts?.coverageCoordinates
-            ? {
-                url: site.artifacts.coveragePngUrl,
-                coordinates: site.artifacts.coverageCoordinates,
-              }
-            : null;
+      this.removeOverlays();
+      const addRaster = (id: string, source: maplibregl.SourceSpecification, opacity: number) => {
+        map!.addSource(id, source);
+        map!.addLayer({
+          id,
+          type: 'raster',
+          source: id,
+          paint: { 'raster-opacity': opacity, 'raster-resampling': 'nearest', 'raster-fade-duration': 0 },
+        });
+      };
 
-        if (this.overlayStyle === 'contours' && !ultraRaster && !ultraTiles) {
+      const visible = this.localSites.filter((s: Site) => s.visible !== false);
+      const network = this.networkMode === 'off' ? [] : visible.flatMap((s: Site) => (s.ultra ? [s.ultra] : []));
+      if (this.networkMode !== 'off' && network.length) {
+        const d = this.splatParams.display;
+        const source = ultraTileSource(network, d, this.splatParams.receiver.rx_sensitivity, this.networkMode);
+        addRaster(NETWORK_ID, source, 1 - d.overlay_transparency / 100);
+      }
+
+      for (const site of visible) {
+        if (site.ultra && network.length) continue;
+        const id = `coverage-${site.id}`;
+        const { display } = site.params;
+        const sensitivity = site.params.receiver.rx_sensitivity;
+        const opacity = 1 - display.overlay_transparency / 100;
+        if (this.overlayStyle === 'contours') {
           const geojson = coverageContours(site.result, {
-            colorScale: site.params.display.color_scale,
-            minDbm: site.params.display.min_dbm,
-            maxDbm: site.params.display.max_dbm,
-            sensitivityDbm: site.params.receiver.rx_sensitivity,
+            colorScale: display.color_scale,
+            minDbm: display.min_dbm,
+            maxDbm: display.max_dbm,
+            sensitivityDbm: sensitivity,
           });
-          map!.addSource(id, { type: 'geojson', data: geojson });
+          map.addSource(id, { type: 'geojson', data: geojson });
           // Features are ordered weakest→strongest, so the stronger bands
           // paint on top and the visible color is the highest level reached.
-          map!.addLayer({
+          map.addLayer({
             id,
             type: 'fill',
             source: id,
             paint: { 'fill-color': ['get', 'color'], 'fill-opacity': opacity },
           });
-          map!.addLayer({
+          map.addLayer({
             id: `${id}-line`,
             type: 'line',
             source: id,
             paint: { 'line-color': ['get', 'color'], 'line-width': 0.6, 'line-opacity': Math.min(1, opacity + 0.25) },
           });
-        } else if (ultraTiles && ultraTiles.length > 0) {
-          ultraTiles.forEach((tile, index) => {
-            const tileId = `${id}-tile-${index}`;
-            map!.addSource(tileId, {
-              type: 'image',
-              url: tile.url,
-              coordinates: tile.coordinates,
-            });
-            map!.addLayer({
-              id: tileId,
-              type: 'raster',
-              source: tileId,
-              paint: { 'raster-opacity': opacity, 'raster-resampling': 'nearest' },
-            });
-          });
+        } else if (site.ultra) {
+          addRaster(id, ultraTileSource([site.ultra], display, sensitivity), opacity);
         } else {
-          const image = ultraRaster
-            ? ultraRaster
-            : coverageImage(
-                site.result,
-                site.params.display,
-                site.params.receiver.rx_sensitivity
-              );
-          map!.addSource(id, {
-            type: 'image',
-            url: image.url,
-            coordinates: image.coordinates,
-          });
-          map!.addLayer({
-            id,
-            type: 'raster',
-            source: id,
-            paint: { 'raster-opacity': ultraRaster ? opacity : 1, 'raster-resampling': 'nearest' },
-          });
+          const image = coverageImage(site.result, display, sensitivity);
+          addRaster(id, { type: 'image', url: image.url, coordinates: image.coordinates }, 1);
         }
+      }
+      // Measured points stay readable above the coverage.
+      if (map.getLayer(SURVEY_ID)) map.moveLayer(SURVEY_ID);
+    },
+    /** Draw measured points coloured by how far they are from the prediction. */
+    showMeasurements(points: MeasurementComparison['points']) {
+      if (!map) return;
+      const data: GeoJSON.FeatureCollection = {
+        type: 'FeatureCollection',
+        features: points.map((p) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+          properties: { error: p.error_db },
+        })),
+      };
+      const source = map.getSource<maplibregl.GeoJSONSource>(SURVEY_ID);
+      if (source) {
+        source.setData(data);
+        return;
+      }
+      if (!points.length) return;
+      map.addSource(SURVEY_ID, { type: 'geojson', data });
+      map.addLayer({
+        id: SURVEY_ID,
+        type: 'circle',
+        source: SURVEY_ID,
+        paint: {
+          'circle-radius': 5,
+          'circle-stroke-width': 1,
+          'circle-stroke-color': '#ffffff',
+          'circle-color': ['interpolate', ['linear'], ['get', 'error'], -20, '#c0392b', 0, '#f4f4f4', 20, '#2471a3'],
+        },
       });
+    },
+    /** Move the transmitter pin (and the view, if it is out of sight). */
+    placeTransmitter(lat: number, lon: number) {
+      this.setTxCoords(lat, lon);
+      this.setDraftMarker(lat, lon);
+      if (map && !map.getBounds().contains([lon, lat])) map.easeTo({ center: [lon, lat] });
     },
     initMap() {
       map = new maplibregl.Map({
@@ -982,38 +1076,29 @@ const useStore = defineStore('store', {
         }
       });
 
-      // Tap a contour band to read its signal level (vector-only). Querying
-      // the live coverage fill layers each click keeps it correct as sites
-      // are added/removed; ignored while placing a transmitter.
-      map.on('click', (e: maplibregl.MapMouseEvent) => {
-        if (!map || this.placingMode || this.measureMode || this.overlayStyle !== 'contours') return;
-        const layerIds = this.localSites
-          .map((s) => `coverage-${s.id}`)
-          .filter((id) => map!.getLayer(id));
-        if (layerIds.length === 0) return;
-        const hits = map.queryRenderedFeatures(e.point, { layers: layerIds });
-        if (hits.length === 0) return;
-        const strongest = hits.reduce((a, b) =>
-          ((b.properties?.dbm ?? -999) > (a.properties?.dbm ?? -999) ? b : a)
-        );
-        new maplibregl.Popup({ closeButton: false })
-          .setLngLat(e.lngLat)
-          .setHTML(
-            `<div class="mt-popup"><div class="mt-popup-row"><span>Signal</span>` +
-            `<span>${strongest.properties?.label ?? ''}</span></div></div>`
-          )
-          .addTo(map);
-      });
+      // The level under the mouse is shown in the legend.
       map.on('mousemove', (e: maplibregl.MapMouseEvent) => {
-        // Leave the cursor alone while placing (crosshair) or in heatmap mode.
-        if (!map || this.placingMode || this.measureMode || this.overlayStyle !== 'contours') return;
-        const layerIds = this.localSites
-          .map((s) => `coverage-${s.id}`)
-          .filter((id) => map!.getLayer(id));
-        if (layerIds.length === 0) return;
-        const over = map.queryRenderedFeatures(e.point, { layers: layerIds }).length > 0;
-        map.getCanvas().style.cursor = over ? 'pointer' : '';
+        hoverGone = false;
+        if (this.localSites.length) void this.hoverAt(e.lngLat.lat, wrapLon(e.lngLat.lng));
       });
+      map.on('mouseout', () => {
+        hoverGone = true;
+        hoverNext = undefined;
+        this.hover = null;
+      });
+      // A click draws the profile from the node to that point. It waits a
+      // moment, because a double click is a zoom.
+      map.on('click', (e: maplibregl.MapMouseEvent) => {
+        clearTimeout(mapClickTimer);
+        if (this.placingMode || this.measureMode || this.linkState === 'placing') return;
+        if ((e.originalEvent.target as Element).closest('.maplibregl-marker, .maplibregl-popup')) return;
+        const { lat, lng } = e.lngLat;
+        mapClickTimer = setTimeout(
+          () => this.setLinkTarget(Number(lat.toFixed(6)), Number(wrapLon(lng).toFixed(6))),
+          250
+        );
+      });
+      map.on('dblclick', () => clearTimeout(mapClickTimer));
 
       // The map can construct before the page has its final layout
       // (embedded webviews size the window late), leaving the GL canvas at
@@ -1047,17 +1132,7 @@ const useStore = defineStore('store', {
       const marker = siteMarkers.get(site.id);
       if (marker && !marker.getPopup()?.isOpen()) marker.togglePopup();
     },
-    async cancelSimulation() {
-      if (this.splatParams.simulation.ultra_backend && this.currentUltraJobId) {
-        try {
-          await cancelUltraJob(
-            this.splatParams.simulation.ultra_backend_url || defaultUltraBackendUrl(),
-            this.currentUltraJobId,
-          );
-        } catch (error) {
-          console.warn('Ultra cancel request failed:', error);
-        }
-      }
+    cancelSimulation() {
       abortController?.abort();
     },
     async runSimulation() {
@@ -1079,73 +1154,27 @@ const useStore = defineStore('store', {
         const params = toEngineParams(request);
         console.log('Coverage request:', request);
 
-        const result = this.splatParams.simulation.ultra_backend
-          ? await (async () => {
-              const baseUrl = this.splatParams.simulation.ultra_backend_url || defaultUltraBackendUrl();
-              let surfaceMode: UltraSurfaceMode = 'lod_dtm_plus_buildings';
-              try {
-                const probe = await probeUltraCoverage(
-                  baseUrl,
-                  this.splatParams.transmitter.tx_lat,
-                  this.splatParams.transmitter.tx_lon,
-                  this.splatParams.simulation.simulation_extent * 1000,
-                  abortController.signal,
-                );
-                surfaceMode = probe.recommended_surface_mode || 'lod_dtm_plus_buildings';
-                if (surfaceMode === 'dtm_only') {
-                  surfaceMode = 'lod_dtm_plus_buildings';
-                }
-                if (probe.elevation) {
-                  this.elevationProbe = probe.elevation;
-                  this.updateMarkerTooltip();
-                }
-                console.log('Ultra surface mode probe:', probe.availability, '->', surfaceMode);
-              } catch (probeErr) {
-                console.warn('Ultra coverage probe failed, using combined surface mode:', probeErr);
-              }
-              return runUltraBackend(this.splatParams, abortController.signal, (p) => {
-                this.progress = p;
-              }, {
-                surfaceMode,
-                onJobCreated: (jobId) => {
-                  this.currentUltraJobId = jobId;
-                  this.lastUltraJobId = jobId;
-                },
-              });
-            })()
-          : await (await getEngine()).run(params, {
-              terrain: getTerrain(),
-              signal: abortController.signal,
-              onProgress: (p) => {
-                this.progress = p;
-              },
-            });
-        console.log(
-          this.splatParams.simulation.ultra_backend
-            ? `Computed prototype ultra backend coverage (${result.width}x${result.height})`
-            : `Computed ${result.stats.radials} radials over ${result.stats.pages} pages ` +
-                `in ${(result.stats.elapsedMs / 1000).toFixed(1)}s using ${result.stats.workers} workers`
-        );
-
-        const cropped = cropToRadius(result, request.lat, request.lon, request.radius);
         const siteParams = cloneObject(this.splatParams);
         const id = generateUUID();
-        const stats = coverageStats(
-          cropped,
-          request.lat,
-          request.lon,
-          siteParams.receiver.rx_sensitivity
-        );
-        const site: Site = {
-          params: siteParams,
-          id,
-          result: cropped,
-          visible: true,
-          stats,
-          artifacts: this.splatParams.simulation.ultra_backend ? (result as UltraBackendResult).artifacts : undefined,
-          surfaceMode: this.splatParams.simulation.ultra_backend ? (result as UltraBackendResult).surfaceMode : undefined,
-          sourceCounts: this.splatParams.simulation.ultra_backend ? (result as UltraBackendResult).sourceCounts : undefined,
+        const options = {
+          signal: abortController.signal,
+          onProgress: (p: CoverageProgress) => {
+            this.progress = p;
+          },
         };
+        let site: Site;
+        if (siteParams.simulation.ultra_backend) {
+          site = { id, params: siteParams, visible: true, ...(await runUltraBackend(siteParams, options)) };
+        } else {
+          const result = await (await getEngine()).run(params, { terrain: getTerrain(), ...options });
+          console.log(
+            `Computed ${result.stats.radials} radials over ${result.stats.pages} pages ` +
+              `in ${(result.stats.elapsedMs / 1000).toFixed(1)}s using ${result.stats.workers} workers`
+          );
+          const cropped = cropToRadius(result, request.lat, request.lon, request.radius);
+          const stats = coverageStats(cropped, request.lat, request.lon, siteParams.receiver.rx_sensitivity);
+          site = { id, params: siteParams, visible: true, result: cropped, stats };
+        }
         this.localSites.push(site);
 
         // The draft pin becomes a persistent, labeled site marker.
@@ -1159,10 +1188,17 @@ const useStore = defineStore('store', {
             : undefined;
           const popup = new maplibregl.Popup({ closeButton: true, offset: 46 })
             .setDOMContent(buildSitePopup(site));
-          const marker = new maplibregl.Marker({ element: sitePinElement(elevText), anchor: 'bottom' })
+          const marker = new maplibregl.Marker({ element: sitePinElement(elevText), anchor: 'bottom', draggable: true })
             .setLngLat([request.lon, request.lat])
             .setPopup(popup)
             .addTo(map);
+          // Dragging it picks a new position: the pin of this result goes back to
+          // where it was computed and a new one stays where it was dropped.
+          marker.on('dragend', () => {
+            const { lat, lng } = marker.getLngLat();
+            marker.setLngLat([request.lon, request.lat]);
+            this.placeTransmitter(Number(lat.toFixed(6)), Number(wrapLon(lng).toFixed(6)));
+          });
           siteMarkers.set(id, marker);
         }
 
@@ -1183,79 +1219,6 @@ const useStore = defineStore('store', {
           this.simulationState = 'failed';
         }
       } finally {
-        this.currentUltraJobId = '';
-        this.progress = null;
-        abortController = undefined;
-      }
-    },
-    async loadExistingUltraJob(jobId?: string): Promise<void> {
-      const idToLoad = jobId || this.lastUltraJobId || this.currentUltraJobId;
-      if (!idToLoad) {
-        this.errorMessage = 'No Ultra job ID available to load';
-        this.simulationState = 'failed';
-        return;
-      }
-      const baseUrl = this.splatParams.simulation.ultra_backend_url || defaultUltraBackendUrl();
-      this.simulationState = 'simulating';
-      this.errorMessage = '';
-      try {
-        const result = await loadUltraJobResult(baseUrl, idToLoad, undefined, (p) => {
-          this.progress = p;
-        });
-        const request = {
-          lat: this.splatParams.transmitter.tx_lat,
-          lon: this.splatParams.transmitter.tx_lon,
-          radius: this.splatParams.simulation.simulation_extent * 1000,
-        };
-        const cropped = cropToRadius(result, request.lat, request.lon, request.radius);
-        const siteParams = cloneObject(this.splatParams);
-        const id = generateUUID();
-        const stats = coverageStats(
-          cropped,
-          request.lat,
-          request.lon,
-          siteParams.receiver.rx_sensitivity
-        );
-        const site: Site = {
-          params: siteParams,
-          id,
-          result: cropped,
-          visible: true,
-          stats,
-          artifacts: (result as UltraBackendResult).artifacts,
-          surfaceMode: (result as UltraBackendResult).surfaceMode,
-          sourceCounts: (result as UltraBackendResult).sourceCounts,
-        };
-        this.localSites.push(site);
-        this.lastUltraJobId = idToLoad;
-
-        this.cancelPlaceOnMap();
-        this.clearDraftMarker();
-        if (map) {
-          const elevText = this.elevationProbe?.available
-            ? ((this.elevationProbe.structure_m ?? 0) > 0.5
-                ? `🏢 ${this.elevationProbe.surface_m}m`
-                : `📍 ${this.elevationProbe.surface_m}m`)
-            : undefined;
-          const popup = new maplibregl.Popup({ closeButton: true, offset: 46 })
-            .setDOMContent(buildSitePopup(site));
-          const marker = new maplibregl.Marker({ element: sitePinElement(elevText), anchor: 'bottom' })
-            .setLngLat([request.lon, request.lat])
-            .setPopup(popup)
-            .addTo(map);
-          siteMarkers.set(id, marker);
-        }
-
-        this.syncOverlays();
-        this.simulationState = 'completed';
-        postCoverageToBridge(site);
-        this.splatParams.transmitter.name = randanimalSync();
-      } catch (error) {
-        console.error('Failed to load ultra job:', error);
-        this.errorMessage = error instanceof Error ? error.message : String(error);
-        this.simulationState = 'failed';
-      } finally {
-        this.currentUltraJobId = '';
         this.progress = null;
         abortController = undefined;
       }
@@ -1263,4 +1226,4 @@ const useStore = defineStore('store', {
   }
 });
 
-export { useStore }
+export { useStore };

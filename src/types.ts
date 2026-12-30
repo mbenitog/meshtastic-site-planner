@@ -1,11 +1,16 @@
 import type { CoverageResult } from './engine/CoverageEngine';
 import type { CoverageStats } from './coverageStats';
 
-export interface CoverageTile {
-    url: string;
-    coordinates: [[number, number], [number, number], [number, number], [number, number]];
-    width?: number;
-    height?: number;
+export type UltraSurfaceMode = 'lod_dtm_plus_buildings' | 'lod_dtm_plus_surface' | 'dtm_only';
+
+/** Where the full-resolution result of an ultra run lives. */
+export interface UltraSite {
+    baseUrl: string;
+    jobId: string;
+    bounds: CoverageResult['bounds'];
+    surfaceMode: string;
+    roughTerrain?: boolean;
+    sourceCounts: Record<string, number>;
 }
 
 export interface Site {
@@ -18,16 +23,8 @@ export interface Site {
     visible: boolean;
     /** Coverage area / range / fraction, computed once at simulation time. */
     stats: CoverageStats;
-    /** Optional backend artifacts for ultra runs. */
-    artifacts?: {
-        coverageTiles?: CoverageTile[];
-        coveragePngUrl?: string;
-        coverageWorldUrl?: string;
-        coverageMetaUrl?: string;
-        coverageCoordinates?: [[number, number], [number, number], [number, number], [number, number]];
-    };
-    surfaceMode?: string;
-    sourceCounts?: Record<string, number>;
+    /** Set for runs of the ultra backend; `result` is then only a preview. */
+    ultra?: UltraSite;
 }
 export interface SplatParams {
     transmitter: {
@@ -63,6 +60,11 @@ export interface SplatParams {
          * Optional so callers can rely on the in-memory default being set on
          * load without round-tripping a stale value through localStorage. */
         ultra_backend_url?: string;
+        ultra_surface_mode: UltraSurfaceMode;
+        /** Added to every level the ultra backend predicts, dB. */
+        ultra_calibration_db: number;
+        /** Count middle ridges and what mountain slopes scatter. */
+        ultra_rough_terrain: boolean;
     };
     display: {
         color_scale: string;

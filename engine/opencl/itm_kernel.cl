@@ -11,15 +11,9 @@
  *   -DUSE_DOUBLE  -> real_t = double   (requires cl_khr_fp64)
  *   (undefined)   -> real_t = float
  *
- * Porting notes (see docs/gpu-ultra-backend.md):
+ * Porting notes (see docs/ultra-dsm.md):
  *   * C++ function-scope `static` locals are forbidden in OpenCL C and are
  *     hoisted into an `itm_state` struct held privately by each work-item.
- *     This is semantically equivalent because ultra_main resets prop.mdp=-1
- *     on every call, so every point_to_point_ITM invocation re-initialises
- *     all of that state before use.
- *   * d1thx's dynamic `new[]` is replaced by a fixed-size __global scratch
- *     buffer (one per work-item). Max scratch entries = 256 (n = 10*ka-5,
- *     ka in [4,25] -> n in [35,245]).
  *   * complex<double> is represented as real2_t (.x = re, .y = im) with
  *     hand-written cdiv/csqrtc/cabq/cabsv helpers, to avoid relying on
  *     complex built-ins whose availability/behaviour varies across drivers.
@@ -543,301 +537,136 @@ static void lrprop(real_t d, private prop_type* prop, private propa_type* propa,
 }
 
 /* ----------------------------------------------------------------------- */
-/* hzns / z1sq1 / qtile / d1thx  (operate on __global profile/scratch)     */
+/* z1sq1 / spread over the private, resampled d1thx profile                 */
 /* ----------------------------------------------------------------------- */
 
-static void hzns(__global real_t* pfl, private prop_type* prop)
-{
-    int np = (int)pfl[0];
-    real_t xi = pfl[1];
-    real_t za = pfl[2] + prop->hg[0];
-    real_t zb = pfl[np+2] + prop->hg[1];
-    real_t qc = (real_t)0.5 * prop->gme;
-    real_t q = qc * prop->dist;
-    int wq;
-    real_t sa, sb;
-    prop->the[1] = (zb - za) / prop->dist;
-    prop->the[0] = prop->the[1] - q;
-    prop->the[1] = -prop->the[1] - q;
-    prop->dl[0] = prop->dist;
-    prop->dl[1] = prop->dist;
-    if (np >= 2) {
-        sa = (real_t)0.0;
-        sb = prop->dist;
-        wq = 1;
-        for (int i = 1; i < np; i++) {
-            sa += xi;
-            sb -= xi;
-            q = pfl[i+2] - (qc*sa + prop->the[0])*sa - za;
-            if (q > (real_t)0.0) {
-                prop->the[0] += q / sa;
-                prop->dl[0] = sa;
-                wq = 0;
-            }
-            if (!wq) {
-                q = pfl[i+2] - (qc*sb + prop->the[1])*sb - zb;
-                if (q > (real_t)0.0) {
-                    prop->the[1] += q / sb;
-                    prop->dl[1] = sb;
-                }
-            }
-        }
-    }
-}
+/* From here to avar everything is float in both builds: heights are whole
+ * metres and the statistics are empirical curves, so FP64 changes no result
+ * (checked cell by cell) and costs a third of the time. */
+#define D1THX_LEN 256   /* n = 10*ka-5, ka in [4,25] -> n in [35,245]; +2 */
 
-static void z1sq1(__global real_t* z, real_t x1, real_t x2,
-                  private real_t* z0, private real_t* zn)
+static void z1sq1(private float* z, float x1, float x2,
+                  private float* z0, private float* zn)
 {
-    real_t xn, xa, xb, x, a, b;
+    float xn, xa, xb, x, a, b;
     int n, ja, jb;
     xn = z[0];
-    xa = (int)FDIM(x1 / z[1], (real_t)0.0);
+    xa = (int)FDIM(x1 / z[1], 0.0f);
     xb = xn - (int)FDIM(xn, x2 / z[1]);
     if (xb <= xa) {
-        xa = FDIM(xa, (real_t)1.0);
-        xb = xn - FDIM(xn, xb + (real_t)1.0);
+        xa = FDIM(xa, 1.0f);
+        xb = xn - FDIM(xn, xb + 1.0f);
     }
     ja = (int)xa;
     jb = (int)xb;
     n = jb - ja;
     xa = xb - xa;
-    x = (real_t)-0.5 * xa;
+    x = -0.5f * xa;
     xb += x;
-    a = (real_t)0.5 * (z[ja+2] + z[jb+2]);
-    b = (real_t)0.5 * (z[ja+2] - z[jb+2]) * x;
+    a = 0.5f * (z[ja+2] + z[jb+2]);
+    b = 0.5f * (z[ja+2] - z[jb+2]) * x;
     for (int i = 2; i <= n; ++i) {
         ++ja;
-        x += (real_t)1.0;
+        x += 1.0f;
         a += z[ja+2];
         b += z[ja+2] * x;
     }
     a /= xa;
-    b = b * (real_t)12.0 / ((xa*xa + (real_t)2.0) * xa);
+    b = b * 12.0f / ((xa*xa + 2.0f) * xa);
     *z0 = a - b * xb;
     *zn = a + b * (xn - xb);
 }
 
-static real_t qtile(int nn, __global real_t* a, int ir)
+/* k-th (from 0) highest of the values listed in bin `b`, which few share */
+static float pick(private const float* a, private const uchar* bin, int n, int b, int k)
 {
-    real_t q = (real_t)0.0, r;
-    int m, n, i, j, j1 = 0, i0 = 0, k;
-    int done = 0;
-    int goto10 = 1;
-    m = 0;
-    n = nn;
-    k = imin(imax(0, ir), n);
-    while (!done) {
-        if (goto10) {
-            q = a[k];
-            i0 = m;
-            j1 = n;
+    float below = INFINITY;
+    for (;;) {
+        float best = -INFINITY;
+        int same = 0;
+        for (int i = 0; i < n; i++) {
+            if (bin[i] != b || a[i] >= below) continue;
+            if (a[i] > best) { best = a[i]; same = 1; }
+            else if (a[i] == best) same++;
         }
-        i = i0;
-        while (i <= n && a[i] >= q) i++;
-        if (i > n) i = n;
-        j = j1;
-        while (j >= m && a[j] <= q) j--;
-        if (j < m) j = m;
-        if (i < j) {
-            r = a[i]; a[i] = a[j]; a[j] = r;
-            i0 = i + 1;
-            j1 = j - 1;
-            goto10 = 0;
-        } else if (i < k) {
-            a[k] = a[i];
-            a[i] = q;
-            m = i + 1;
-            goto10 = 1;
-        } else if (j > k) {
-            a[k] = a[j];
-            a[j] = q;
-            n = j - 1;
-            goto10 = 1;
-        } else {
-            done = 1;
-        }
+        if (k < same || !same) return best;
+        k -= same;
+        below = best;
     }
-    return q;
 }
 
-#define D1THX_SCRATCH_LEN 256   /* n = 10*ka-5, ka in [4,25] -> n in [35,245]; +2 */
-
-static real_t d1thx(__global real_t* pfl, real_t x1, real_t x2,
-                    __global real_t* s)
+/* Difference between the hi-th highest and the lo-th lowest (both from 0) of
+ * the n values of a, once the line za + zb * j is taken from them. */
+static float spread(private float* a, int n, float za, float zb, int hi, int lo)
 {
-    int np, ka, kb, n, k, j;
-    real_t d1thxv, sn, xa, xb;
-    np = (int)pfl[0];
-    xa = x1 / pfl[1];
-    xb = x2 / pfl[1];
-    d1thxv = (real_t)0.0;
-    if (xb - xa < (real_t)2.0)
-        return d1thxv;
-    ka = (int)((real_t)0.1 * (xb - xa + (real_t)8.0));
-    ka = imin(imax(4, ka), 25);
-    n = 10*ka - 5;
-    kb = n - ka + 1;
-    sn = n - 1;
-    s[0] = sn;
-    s[1] = (real_t)1.0;
-    xb = (xb - xa) / sn;
-    k = (int)(xa + (real_t)1.0);
-    xa -= (real_t)k;
+    uchar bin[D1THX_LEN], count[64];
+    float top = -INFINITY, low = INFINITY;
+    int j, b0, b1;
     for (j = 0; j < n; j++) {
-        while (xa > (real_t)0.0 && k < np) {
-            xa -= (real_t)1.0;
-            ++k;
-        }
-        s[j+2] = pfl[k+2] + (pfl[k+2] - pfl[k+1]) * xa;
-        xa = xa + xb;
+        float v = a[j] - (za + zb * (float)j);
+        a[j] = v;
+        top = fmax(top, v);
+        low = fmin(low, v);
     }
-    {
-        real_t za, zb;
-        z1sq1(s, (real_t)0.0, sn, &za, &zb);
-        xa = za; xb = zb;
-    }
-    xb = (xb - xa) / sn;
+    if (!(top > low)) return 0.0f;
+    for (j = 0; j < 64; j++) count[j] = 0;
+    float scale = 63.0f / (top - low);
     for (j = 0; j < n; j++) {
-        s[j+2] -= xa;
-        xa = xa + xb;
+        int b = (int)((a[j] - low) * scale);
+        bin[j] = (uchar)b;
+        count[b]++;
     }
-    d1thxv = qtile(n-1, s+2, ka-1) - qtile(n-1, s+2, kb-1);
-    d1thxv /= (real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3);
-    return d1thxv;
-}
-
-/* ----------------------------------------------------------------------- */
-/* qlra / qlrpfl                                                           */
-/* ----------------------------------------------------------------------- */
-
-static void qlra(int kst[2], int klimx, int mdvarx,
-                 private prop_type* prop, private propv_type* propv)
-{
-    real_t q;
-    for (int j = 0; j < 2; ++j) {
-        if (kst[j] <= 0) {
-            prop->he[j] = prop->hg[j];
-        } else {
-            q = (real_t)4.0;
-            if (kst[j] != 1) q = (real_t)9.0;
-            if (prop->hg[j] < (real_t)5.0)
-                q *= sin((real_t)0.3141593 * prop->hg[j]);
-            prop->he[j] = prop->hg[j] + ((real_t)1.0 + q) * exp(-rmin((real_t)20.0, (real_t)2.0 * prop->hg[j] / rmax((real_t)1e-3, prop->dh)));
-        }
-        q = sqrt((real_t)2.0 * prop->he[j] / prop->gme);
-        prop->dl[j] = q * exp((real_t)-0.07 * sqrt(prop->dh / rmax(prop->he[j], (real_t)5.0)));
-        prop->the[j] = ((real_t)0.65 * prop->dh * (q / prop->dl[j] - (real_t)1.0) - (real_t)2.0 * prop->he[j]) / q;
-    }
-    prop->mdp = 1;
-    propv->lvar = imax(propv->lvar, 3);
-    if (mdvarx >= 0) {
-        propv->mdvar = mdvarx;
-        propv->lvar = imax(propv->lvar, 4);
-    }
-    if (klimx > 0) {
-        propv->klim = klimx;
-        propv->lvar = 5;
-    }
-}
-
-static void qlrpfl(__global real_t* pfl, int klimx, int mdvarx,
-                   private prop_type* prop, private propa_type* propa,
-                   private propv_type* propv, private itm_state* st,
-                   __global real_t* scratch)
-{
-    int np, j;
-    real_t xl[2], q, za, zb, temp;
-    prop->dist = pfl[0] * pfl[1];
-    np = (int)pfl[0];
-    hzns(pfl, prop);
-    for (j = 0; j < 2; j++)
-        xl[j] = rmin((real_t)15.0 * prop->hg[j], (real_t)0.1 * prop->dl[j]);
-    xl[1] = prop->dist - xl[1];
-    prop->dh = d1thx(pfl, xl[0], xl[1], scratch);
-    if (prop->dl[0] + prop->dl[1] > (real_t)1.5 * prop->dist) {
-        z1sq1(pfl, xl[0], xl[1], &za, &zb);
-        prop->he[0] = prop->hg[0] + FDIM(pfl[2], za);
-        prop->he[1] = prop->hg[1] + FDIM(pfl[np+2], zb);
-        for (j = 0; j < 2; j++)
-            prop->dl[j] = sqrt((real_t)2.0 * prop->he[j] / prop->gme) * exp((real_t)-0.07 * sqrt(prop->dh / rmax(prop->he[j], (real_t)5.0)));
-        q = prop->dl[0] + prop->dl[1];
-        if (q <= prop->dist) {
-            temp = prop->dist / q;
-            q = temp * temp;
-            for (j = 0; j < 2; j++) {
-                prop->he[j] *= q;
-                prop->dl[j] = sqrt((real_t)2.0 * prop->he[j] / prop->gme) * exp((real_t)-0.07 * sqrt(prop->dh / rmax(prop->he[j], (real_t)5.0)));
-            }
-        }
-        for (j = 0; j < 2; j++) {
-            q = sqrt((real_t)2.0 * prop->he[j] / prop->gme);
-            prop->the[j] = ((real_t)0.65 * prop->dh * (q / prop->dl[j] - (real_t)1.0) - (real_t)2.0 * prop->he[j]) / q;
-        }
-    } else {
-        z1sq1(pfl, xl[0], (real_t)0.9 * prop->dl[0], &za, &q);
-        z1sq1(pfl, prop->dist - (real_t)0.9 * prop->dl[1], xl[1], &q, &zb);
-        prop->he[0] = prop->hg[0] + FDIM(pfl[2], za);
-        prop->he[1] = prop->hg[1] + FDIM(pfl[np+2], zb);
-    }
-    prop->mdp = -1;
-    propv->lvar = imax(propv->lvar, 3);
-    if (mdvarx >= 0) {
-        propv->mdvar = mdvarx;
-        propv->lvar = imax(propv->lvar, 4);
-    }
-    if (klimx > 0) {
-        propv->klim = klimx;
-        propv->lvar = 5;
-    }
-    lrprop((real_t)0.0, prop, propa, st);
+    for (b1 = 63; hi >= count[b1]; b1--) hi -= count[b1];
+    for (b0 = 0; lo >= count[b0]; b0++) lo -= count[b0];
+    return pick(a, bin, n, b1, hi) - pick(a, bin, n, b0, count[b0] - 1 - lo);
 }
 
 /* ----------------------------------------------------------------------- */
 /* avar (single call per point_to_point_ITM; statics -> locals)            */
 /* ----------------------------------------------------------------------- */
 
-static real_t avar(real_t zzt, real_t zzl, real_t zzc,
+static float avar(float zzt, float zzl, float zzc,
                    private prop_type* prop, private propv_type* propv)
 {
     /* formerly `static` -> locals (only called once per ITM call, lvar=5) */
     int kdv = 0;
     int ws = 0, w1 = 0;
-    real_t dexa=(real_t)0.0, de=(real_t)0.0, vmd=(real_t)0.0, vs0=(real_t)0.0;
-    real_t sgl=(real_t)0.0, sgtm=(real_t)0.0, sgtp=(real_t)0.0, sgtd=(real_t)0.0, tgtd=(real_t)0.0;
-    real_t gm=(real_t)0.0, gp=(real_t)0.0;
-    real_t cv1=(real_t)0.0, cv2=(real_t)0.0, yv1=(real_t)0.0, yv2=(real_t)0.0, yv3=(real_t)0.0;
-    real_t csm1=(real_t)0.0, csm2=(real_t)0.0, ysm1=(real_t)0.0, ysm2=(real_t)0.0, ysm3=(real_t)0.0;
-    real_t csp1=(real_t)0.0, csp2=(real_t)0.0, ysp1=(real_t)0.0, ysp2=(real_t)0.0, ysp3=(real_t)0.0;
-    real_t csd1=(real_t)0.0, zd=(real_t)0.0;
-    real_t cfm1=(real_t)0.0, cfm2=(real_t)0.0, cfm3=(real_t)0.0;
-    real_t cfp1=(real_t)0.0, cfp2=(real_t)0.0, cfp3=(real_t)0.0;
+    float dexa=0.0f, de=0.0f, vmd=0.0f, vs0=0.0f;
+    float sgl=0.0f, sgtm=0.0f, sgtp=0.0f, sgtd=0.0f, tgtd=0.0f;
+    float gm=0.0f, gp=0.0f;
+    float cv1=0.0f, cv2=0.0f, yv1=0.0f, yv2=0.0f, yv3=0.0f;
+    float csm1=0.0f, csm2=0.0f, ysm1=0.0f, ysm2=0.0f, ysm3=0.0f;
+    float csp1=0.0f, csp2=0.0f, ysp1=0.0f, ysp2=0.0f, ysp3=0.0f;
+    float csd1=0.0f, zd=0.0f;
+    float cfm1=0.0f, cfm2=0.0f, cfm3=0.0f;
+    float cfp1=0.0f, cfp2=0.0f, cfp3=0.0f;
 
-    real_t bv1[7]={(real_t)-9.67,(real_t)-0.62,(real_t)1.26,(real_t)-9.21,(real_t)-0.62,(real_t)-0.39,(real_t)3.15};
-    real_t bv2[7]={(real_t)12.7,(real_t)9.19,(real_t)15.5,(real_t)9.05,(real_t)9.19,(real_t)2.86,(real_t)857.9};
-    real_t xv1[7]={(real_t)144.9e3,(real_t)228.9e3,(real_t)262.6e3,(real_t)84.1e3,(real_t)228.9e3,(real_t)141.7e3,(real_t)2222.e3};
-    real_t xv2[7]={(real_t)190.3e3,(real_t)205.2e3,(real_t)185.2e3,(real_t)101.1e3,(real_t)205.2e3,(real_t)315.9e3,(real_t)164.8e3};
-    real_t xv3[7]={(real_t)133.8e3,(real_t)143.6e3,(real_t)99.8e3,(real_t)98.6e3,(real_t)143.6e3,(real_t)167.4e3,(real_t)116.3e3};
-    real_t bsm1[7]={(real_t)2.13,(real_t)2.66,(real_t)6.11,(real_t)1.98,(real_t)2.68,(real_t)6.86,(real_t)8.51};
-    real_t bsm2[7]={(real_t)159.5,(real_t)7.67,(real_t)6.65,(real_t)13.11,(real_t)7.16,(real_t)10.38,(real_t)169.8};
-    real_t xsm1[7]={(real_t)762.2e3,(real_t)100.4e3,(real_t)138.2e3,(real_t)139.1e3,(real_t)93.7e3,(real_t)187.8e3,(real_t)609.8e3};
-    real_t xsm2[7]={(real_t)123.6e3,(real_t)172.5e3,(real_t)242.2e3,(real_t)132.7e3,(real_t)186.8e3,(real_t)169.6e3,(real_t)119.9e3};
-    real_t xsm3[7]={(real_t)94.5e3,(real_t)136.4e3,(real_t)178.6e3,(real_t)193.5e3,(real_t)133.5e3,(real_t)108.9e3,(real_t)106.6e3};
-    real_t bsp1[7]={(real_t)2.11,(real_t)6.87,(real_t)10.08,(real_t)3.68,(real_t)4.75,(real_t)8.58,(real_t)8.43};
-    real_t bsp2[7]={(real_t)102.3,(real_t)15.53,(real_t)9.60,(real_t)159.3,(real_t)8.12,(real_t)13.97,(real_t)8.19};
-    real_t xsp1[7]={(real_t)636.9e3,(real_t)138.7e3,(real_t)165.3e3,(real_t)464.4e3,(real_t)93.2e3,(real_t)216.0e3,(real_t)136.2e3};
-    real_t xsp2[7]={(real_t)134.8e3,(real_t)143.7e3,(real_t)225.7e3,(real_t)93.1e3,(real_t)135.9e3,(real_t)152.0e3,(real_t)188.5e3};
-    real_t xsp3[7]={(real_t)95.6e3,(real_t)98.6e3,(real_t)129.7e3,(real_t)94.2e3,(real_t)113.4e3,(real_t)122.7e3,(real_t)122.9e3};
-    real_t bsd1[7]={(real_t)1.224,(real_t)0.801,(real_t)1.380,(real_t)1.000,(real_t)1.224,(real_t)1.518,(real_t)1.518};
-    real_t bzd1[7]={(real_t)1.282,(real_t)2.161,(real_t)1.282,(real_t)20.,(real_t)1.282,(real_t)1.282,(real_t)1.282};
-    real_t bfm1[7]={(real_t)1.0,(real_t)1.0,(real_t)1.0,(real_t)1.0,(real_t)0.92,(real_t)1.0,(real_t)1.0};
-    real_t bfm2[7]={(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.25,(real_t)0.0,(real_t)0.0};
-    real_t bfm3[7]={(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)0.0,(real_t)1.77,(real_t)0.0,(real_t)0.0};
-    real_t bfp1[7]={(real_t)1.0,(real_t)0.93,(real_t)1.0,(real_t)0.93,(real_t)0.93,(real_t)1.0,(real_t)1.0};
-    real_t bfp2[7]={(real_t)0.0,(real_t)0.31,(real_t)0.0,(real_t)0.19,(real_t)0.31,(real_t)0.0,(real_t)0.0};
-    real_t bfp3[7]={(real_t)0.0,(real_t)2.00,(real_t)0.0,(real_t)1.79,(real_t)2.00,(real_t)0.0,(real_t)0.0};
+    float bv1[7]={-9.67f,-0.62f,1.26f,-9.21f,-0.62f,-0.39f,3.15f};
+    float bv2[7]={12.7f,9.19f,15.5f,9.05f,9.19f,2.86f,857.9f};
+    float xv1[7]={144.9e3f,228.9e3f,262.6e3f,84.1e3f,228.9e3f,141.7e3f,2222.e3f};
+    float xv2[7]={190.3e3f,205.2e3f,185.2e3f,101.1e3f,205.2e3f,315.9e3f,164.8e3f};
+    float xv3[7]={133.8e3f,143.6e3f,99.8e3f,98.6e3f,143.6e3f,167.4e3f,116.3e3f};
+    float bsm1[7]={2.13f,2.66f,6.11f,1.98f,2.68f,6.86f,8.51f};
+    float bsm2[7]={159.5f,7.67f,6.65f,13.11f,7.16f,10.38f,169.8f};
+    float xsm1[7]={762.2e3f,100.4e3f,138.2e3f,139.1e3f,93.7e3f,187.8e3f,609.8e3f};
+    float xsm2[7]={123.6e3f,172.5e3f,242.2e3f,132.7e3f,186.8e3f,169.6e3f,119.9e3f};
+    float xsm3[7]={94.5e3f,136.4e3f,178.6e3f,193.5e3f,133.5e3f,108.9e3f,106.6e3f};
+    float bsp1[7]={2.11f,6.87f,10.08f,3.68f,4.75f,8.58f,8.43f};
+    float bsp2[7]={102.3f,15.53f,9.60f,159.3f,8.12f,13.97f,8.19f};
+    float xsp1[7]={636.9e3f,138.7e3f,165.3e3f,464.4e3f,93.2e3f,216.0e3f,136.2e3f};
+    float xsp2[7]={134.8e3f,143.7e3f,225.7e3f,93.1e3f,135.9e3f,152.0e3f,188.5e3f};
+    float xsp3[7]={95.6e3f,98.6e3f,129.7e3f,94.2e3f,113.4e3f,122.7e3f,122.9e3f};
+    float bsd1[7]={1.224f,0.801f,1.380f,1.000f,1.224f,1.518f,1.518f};
+    float bzd1[7]={1.282f,2.161f,1.282f,20.f,1.282f,1.282f,1.282f};
+    float bfm1[7]={1.0f,1.0f,1.0f,1.0f,0.92f,1.0f,1.0f};
+    float bfm2[7]={0.0f,0.0f,0.0f,0.0f,0.25f,0.0f,0.0f};
+    float bfm3[7]={0.0f,0.0f,0.0f,0.0f,1.77f,0.0f,0.0f};
+    float bfp1[7]={1.0f,0.93f,1.0f,0.93f,0.93f,1.0f,1.0f};
+    float bfp2[7]={0.0f,0.31f,0.0f,0.19f,0.31f,0.0f,0.0f};
+    float bfp3[7]={0.0f,2.00f,0.0f,1.79f,2.00f,0.0f,0.0f};
 
-    real_t rt=(real_t)7.8, rl=(real_t)24.0, avarv, q, vs, zt, zl, zc;
-    real_t sgt, yr, temp1, temp2;
+    float rt=7.8f, rl=24.0f, avarv, q, vs, zt, zl, zc;
+    float sgt, yr, temp1, temp2;
     int temp_klim = propv->klim - 1;
 
     if (propv->lvar > 0) {
@@ -865,16 +694,16 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
             if (w1) kdv -= 10;
             if (kdv < 0 || kdv > 3) { kdv = 0; prop->kwx = imax(prop->kwx, 2); }
             case 3:
-            q = log((real_t)0.133 * prop->wn);
-            gm = cfm1 + cfm2 / ((cfm3*q*cfm3*q) + (real_t)1.0);
-            gp = cfp1 + cfp2 / ((cfp3*q*cfp3*q) + (real_t)1.0);
+            q = log(0.133f * prop->wn);
+            gm = cfm1 + cfm2 / ((cfm3*q*cfm3*q) + 1.0f);
+            gp = cfp1 + cfp2 / ((cfp3*q*cfp3*q) + 1.0f);
             case 2:
-            dexa = sqrt((real_t)18e6 * prop->he[0]) + sqrt((real_t)18e6 * prop->he[1]) + pow(((real_t)575.7e12 / prop->wn), THIRD);
+            dexa = sqrt((float)18e6 * prop->he[0]) + sqrt((float)18e6 * prop->he[1]) + pow((575.7e12f / prop->wn), THIRD);
             case 1:
             if (prop->dist < dexa)
-                de = (real_t)130e3 * prop->dist / dexa;
+                de = (float)130e3 * prop->dist / dexa;
             else
-                de = (real_t)130e3 + prop->dist - dexa;
+                de = (float)130e3 + prop->dist - dexa;
         }
         vmd = curve(cv1, cv2, yv1, yv2, yv3, de);
         sgtm = curve(csm1, csm2, ysm1, ysm2, ysm3, de) * gm;
@@ -882,15 +711,15 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         sgtd = sgtp * csd1;
         tgtd = (sgtp - sgtd) * zd;
         if (w1) {
-            sgl = (real_t)0.0;
+            sgl = 0.0f;
         } else {
-            q = ((real_t)1.0 - (real_t)0.8 * exp(-prop->dist / (real_t)50e3)) * prop->dh * prop->wn;
-            sgl = (real_t)10.0 * q / (q + (real_t)13.0);
+            q = (1.0f - 0.8f * exp(-prop->dist / (float)50e3)) * prop->dh * prop->wn;
+            sgl = 10.0f * q / (q + 13.0f);
         }
         if (ws) {
-            vs0 = (real_t)0.0;
+            vs0 = 0.0f;
         } else {
-            temp1 = ((real_t)5.0 + (real_t)3.0 * exp(-de / (real_t)100e3));
+            temp1 = (5.0f + 3.0f * exp(-de / (float)100e3));
             vs0 = temp1 * temp1;
         }
         propv->lvar = 0;
@@ -902,9 +731,9 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         case 1: zl = zc; break;
         case 2: zl = zt; break;
     }
-    if (fabs(zt) > (real_t)3.1 || fabs(zl) > (real_t)3.1 || fabs(zc) > (real_t)3.1)
+    if (fabs(zt) > 3.1f || fabs(zl) > 3.1f || fabs(zc) > 3.1f)
         prop->kwx = imax(prop->kwx, 1);
-    if (zt < (real_t)0.0)
+    if (zt < 0.0f)
         sgt = sgtm;
     else if (zt <= zd)
         sgt = sgtp;
@@ -914,7 +743,7 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
     temp2 = sgl * zl;
     vs = vs0 + (temp1*temp1) / (rt + zc*zc) + (temp2*temp2) / (rl + zc*zc);
     if (kdv == 0) {
-        yr = (real_t)0.0;
+        yr = 0.0f;
         propv->sgc = sqrt(sgt*sgt + sgl*sgl + vs);
     } else if (kdv == 1) {
         yr = sgt * zt;
@@ -927,284 +756,447 @@ static real_t avar(real_t zzt, real_t zzl, real_t zzc,
         propv->sgc = sqrt(vs);
     }
     avarv = prop->aref - vmd - yr - propv->sgc * zc;
-    if (avarv < (real_t)0.0)
-        avarv = avarv * ((real_t)29.0 - avarv) / ((real_t)29.0 - (real_t)10.0 * avarv);
+    if (avarv < 0.0f)
+        avarv = avarv * (29.0f - avarv) / (29.0f - 10.0f * avarv);
     return avarv;
 }
 
-/* ----------------------------------------------------------------------- */
-/* point_to_point_ITM device function                                      */
-/* ----------------------------------------------------------------------- */
+/* ======================================================================= */
+/* Streaming mixed-precision path (default)                                */
+/*                                                                         */
+/* The profile is never materialised.  Every pass walks the TX->cell line  */
+/* with a 32.32 fixed-point DDA straight over the int16 surface, so there  */
+/* is no per-work-item profile buffer and VRAM no longer limits batching.  */
+/*                                                                         */
+/*   - profile sums (z1sq1) are exact integers                             */
+/*   - the horizon search compares in FP32 and only records WHICH sample   */
+/*     is the horizon; the angles are then evaluated in real_t             */
+/*   - all remaining per-cell ITM maths stays in real_t (FP64 if present)  */
+/*                                                                         */
+/* FP64 runs at 1/32-1/64 rate on consumer GPUs, so moving the O(profile)  */
+/* loops out of it is what makes this fast; the O(1) maths keeps FP64.     */
+/* ======================================================================= */
 
-static void point_to_point_ITM_cl(__global real_t* elev,
-                                  real_t tht_m, real_t rht_m,
-                                  real_t eps_dielect, real_t sgm_conductivity,
-                                  real_t eno_ns_surfref, real_t frq_mhz,
-                                  int radio_climate, int pol, real_t conf, real_t rel,
-                                  private itm_state* st, __global real_t* scratch,
-                                  private real_t* dbloss, private int* errnum)
+typedef struct {
+    __global const short* surf;
+    int w, h;
+    int np;             /* segments; samples are 0..np */
+    real_t xi;          /* metres per segment */
+    long c0, r0;        /* 32.32 start position, +0.5 cell for rounding */
+    long dc, dr;        /* 32.32 step per sample */
+} ray_t;
+
+static int ray_z(private const ray_t* r, int i)
 {
-    prop_type prop;
-    propv_type propv;
-    propa_type propa;
-    real_t zsys = (real_t)0.0;
-    real_t zc, zr, eno, enso, q, fs;
-    int ja, jb, i, np;
+    int c = (int)((r->c0 + r->dc * (long)i) >> 32);
+    int y = (int)((r->r0 + r->dr * (long)i) >> 32);
+    return (int)r->surf[(size_t)y * (size_t)r->w + (size_t)c];
+}
 
-    /* zero the structs */
-    prop.aref=(real_t)0.0; prop.dist=(real_t)0.0;
-    prop.hg[0]=(real_t)0.0; prop.hg[1]=(real_t)0.0;
-    prop.rch[0]=(real_t)0.0; prop.rch[1]=(real_t)0.0;
-    prop.wn=(real_t)0.0; prop.dh=(real_t)0.0; prop.dhd=(real_t)0.0;
-    prop.ens=(real_t)0.0; prop.encc=(real_t)0.0; prop.cch=(real_t)0.0; prop.cd=(real_t)0.0;
-    prop.gme=(real_t)0.0; prop.zgndreal=(real_t)0.0; prop.zgndimag=(real_t)0.0;
-    prop.he[0]=(real_t)0.0; prop.he[1]=(real_t)0.0;
-    prop.dl[0]=(real_t)0.0; prop.dl[1]=(real_t)0.0;
-    prop.the[0]=(real_t)0.0; prop.the[1]=(real_t)0.0;
-    prop.tiw=(real_t)0.0; prop.ght=(real_t)0.0; prop.ghr=(real_t)0.0; prop.rph=(real_t)0.0;
-    prop.hht=(real_t)0.0; prop.hhr=(real_t)0.0; prop.tgh=(real_t)0.0; prop.tsgh=(real_t)0.0;
-    prop.thera=(real_t)0.0; prop.thenr=(real_t)0.0;
-    prop.rpl=0; prop.kwx=0; prop.mdp=0; prop.ptx=0; prop.los=0;
-    propv.sgc=(real_t)0.0; propv.lvar=0; propv.mdvar=0; propv.klim=0;
-    propa.dlsa=(real_t)0.0; propa.dx=(real_t)0.0; propa.ael=(real_t)0.0;
-    propa.ak1=(real_t)0.0; propa.ak2=(real_t)0.0; propa.aed=(real_t)0.0;
-    propa.emd=(real_t)0.0; propa.aes=(real_t)0.0; propa.ems=(real_t)0.0;
-    propa.dls[0]=(real_t)0.0; propa.dls[1]=(real_t)0.0;
-    propa.dla=(real_t)0.0; propa.tha=(real_t)0.0;
-    /* itm_state already zero-initialized by the kernel */
+/* step = delta/np rounded to nearest in 32.32 */
+static long ray_step(int delta, int np)
+{
+    long a = (long)abs(delta);
+    long q = ((a << 32) + (long)(np >> 1)) / (long)np;
+    return delta < 0 ? -q : q;
+}
 
+static void ray_init(private ray_t* r, __global const short* surf, int w, int h,
+                     int tx_col, int tx_row, int rx_col, int rx_row, real_t resolution)
+{
+    int dx = rx_col - tx_col, dy = rx_row - tx_row;
+    real_t dc = sqrt((real_t)dx * (real_t)dx + (real_t)dy * (real_t)dy);
+    r->surf = surf; r->w = w; r->h = h;
+    r->np = imax(1, (int)ceil(dc));
+    r->xi = rmax(resolution, dc * resolution) / (real_t)r->np;
+    r->c0 = ((long)tx_col << 32) + 0x80000000L;
+    r->r0 = ((long)tx_row << 32) + 0x80000000L;
+    r->dc = ray_step(dx, r->np);
+    r->dr = ray_step(dy, r->np);
+}
+
+/* mean of samples a..b inclusive, from about 512 of them at most: it only
+ * serves to estimate the air density, where a metre more or less is nothing */
+static real_t ray_mean(private const ray_t* r, int a, int b)
+{
+    int step = imax(1, (b - a + 1) >> 9), n = 0, s = 0;
+    long c = r->c0 + r->dc * (long)a, y = r->r0 + r->dr * (long)a;
+    long dc = r->dc * (long)step, dr = r->dr * (long)step;
+    for (int i = a; i <= b; i += step) {
+        s += (int)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
+        n++;
+        c += dc; y += dr;
+    }
+    return (real_t)s / (real_t)n;
+}
+
+/* Highest ground around each block of 1 << NEAR_SHIFT (or FAR_SHIFT) cells,
+ * counting a margin of one block on every side (build_near, build_far). One
+ * read then bounds all the samples within a block's length of a point, so the
+ * search below skips stretches that lie wholly under the line to the horizon
+ * found so far, which are nearly all of them. */
+#define NEAR_SHIFT 3
+#define FAR_SHIFT 6
+
+typedef struct {
+    __global const short* near;
+    __global const short* far;
+    int near_w, far_w;
+} peaks_t;
+
+/* Whether the samples within `reach` metres of sample mid, which is s metres
+ * from the end of the ray, all stay below the line. The line curves upwards, so
+ * its tangent at mid bounds it; 2 cm cover the rounding of floats. */
+static int all_below(private const ray_t* r, __global const short* top, int top_w, int shift,
+                     int mid, float reach, float s, float z0, float qc, float t)
+{
+    int c = (int)((r->c0 + r->dc * (long)mid) >> 32) >> shift;
+    int y = (int)((r->r0 + r->dr * (long)mid) >> 32) >> shift;
+    float z = (float)top[(size_t)y * (size_t)top_w + (size_t)c];
+    return z - z0 < (qc * s + t) * s - fabs(t + 2.0f * qc * s) * reach - 0.02f;
+}
+
+/* Sample that forms the horizon seen from one end of a stretch of the ray (np
+ * segments from sample base), as a distance in samples from that end; 0 if the
+ * other end is in sight. Only distances k0..stop-1 are looked at. Of equals it
+ * returns the one nearest to the TX. */
+static int ray_horizon(private const ray_t* r, private const peaks_t* p, int base, int np,
+                       int k0, int stop, int from_rx, float z0, float qc, float t)
+{
+    int k = k0, found = 0;
+    float xi = (float)r->xi;
+    long dc = from_rx ? -r->dc : r->dc, dr = from_rx ? -r->dr : r->dr;
+    while (k < stop) {
+        int n = stop - k;
+        if (n >= 2 << FAR_SHIFT && ((k - k0) & ((2 << FAR_SHIFT) - 1)) == 0) {
+            int m = k + (1 << FAR_SHIFT);
+            if (all_below(r, p->far, p->far_w, FAR_SHIFT, base + (from_rx ? np - m : m),
+                          (float)(1 << FAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
+                k += 2 << FAR_SHIFT;
+                continue;
+            }
+        }
+        if (n >= 2 << NEAR_SHIFT) {
+            int m = k + (1 << NEAR_SHIFT);
+            n = 2 << NEAR_SHIFT;
+            if (all_below(r, p->near, p->near_w, NEAR_SHIFT, base + (from_rx ? np - m : m),
+                          (float)(1 << NEAR_SHIFT) * xi, (float)m * xi, z0, qc, t)) {
+                k += n;
+                continue;
+            }
+        }
+        int i = base + (from_rx ? np - k : k);
+        long c = r->c0 + r->dc * (long)i, y = r->r0 + r->dr * (long)i;
+        for (int end = k + n; k < end; k++) {
+            float z = (float)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
+            float s = (float)k * xi;
+            float e = (z - z0) - (qc * s + t) * s;
+            if (e > 0.0f || (from_rx && e == 0.0f)) { t += e / s; found = k; }
+            c += dc; y += dr;
+        }
+    }
+    return found;
+}
+
+/* Also leaves the samples of both horizons in edge[], 0 if there are none. */
+static void ray_hzns(private const ray_t* r, private const peaks_t* p, private prop_type* prop,
+                     private int* edge)
+{
+    int np = r->np;
+    real_t xi = r->xi;
+    real_t za = (real_t)ray_z(r, 0) + prop->hg[0];
+    real_t zb = (real_t)ray_z(r, np) + prop->hg[1];
+    real_t qc = (real_t)0.5 * prop->gme;
+    real_t q = qc * prop->dist;
+    prop->the[1] = (zb - za) / prop->dist;
+    prop->the[0] = prop->the[1] - q;
+    prop->the[1] = -prop->the[1] - q;
+    prop->dl[0] = prop->dist;
+    prop->dl[1] = prop->dist;
+    edge[0] = edge[1] = 0;
+    if (np < 2) return;
+
+    int i0 = ray_horizon(r, p, 0, np, 1, np, 0, (float)za, (float)qc, (float)prop->the[0]);
+    if (!i0) return;
+    real_t s = (real_t)i0 * xi;
+    prop->the[0] = ((real_t)ray_z(r, i0) - za) / s - qc * s;
+    prop->dl[0] = s;
+    /* Outwards from the RX: the steepest obstacle is usually close. */
+    int i1 = ray_horizon(r, p, 0, np, 1, np, 1, (float)zb, (float)qc, (float)prop->the[1]);
+    if (i1) {
+        s = (real_t)i1 * xi;
+        prop->the[1] = ((real_t)ray_z(r, np - i1) - zb) / s - qc * s;
+        prop->dl[1] = s;
+        edge[0] = i0;
+        edge[1] = np - i1;
+    }
+}
+
+/* ---- ridges between the two horizons (rough terrain option) ----
+ *
+ * ITM only knows the first and the last ridge of a path. The ones in between
+ * are found with a string stretched over the terrain, as in the cascaded
+ * method of ITU-R P.526 (section 4.4): string points within 250 m belong to
+ * the same ridge. Each ridge is a knife edge, and ITM gets half the difference
+ * between all of them and just the two it uses, so a path without ridges in
+ * between keeps its level exactly.
+ *
+ * Half, because ITM already bends the whole angle at both of its ridges. It is
+ * what fits a wave solution (parabolic equation) over 479 real profiles of the
+ * Sierra de Madrid: on paths with ridges in between, ITM alone is 11 dB short,
+ * with all of the difference 11 dB over, and with half of it unbiased. In the
+ * Picos de Europa, not used for the fit, the error also drops (20 to 16 dB). */
+#define RIDGE_WEIGHT 0.5f
+#define MAX_RIDGES 16
+#define RIDGE_GAP_M 250.0f
+
+/* Elevation angle from one point to another d metres away. */
+static float rise(float z0, float z1, float d, float qc) { return (z1 - z0) / d - qc * d; }
+
+/* Loss over n points, the first and last of which are the antennas. */
+static float edges_loss(private const float* x, private const float* z, int n, float qc, float wavelength)
+{
+    float loss = 0.0f, cn = 0.0f;   /* cn: 10 log10(Pa / Pb), P.526 eq. 46 to 48 */
+    for (int i = 1; i < n - 1; i++) {
+        float a = x[i] - x[i-1], b = x[i+1] - x[i];
+        float bend = -rise(z[i], z[i-1], a, qc) - rise(z[i], z[i+1], b, qc);
+        float v = bend * sqrt(2.0f * a * b / (wavelength * (a + b)));
+        if (v > -0.78f)
+            loss += 6.9f + 20.0f * log10(sqrt((v - 0.1f) * (v - 0.1f) + 1.0f) + v - 0.1f);
+        cn += log10(b / (a + b));
+    }
+    cn += log10((x[n-1] - x[0]) / (x[n-1] - x[n-2]));
+    return loss - 10.0f * cn;
+}
+
+/* dB that the ridges between samples first and last add. */
+static float ridge_loss(private const ray_t* r, private const peaks_t* p, private const prop_type* prop,
+                        int first, int last)
+{
+    float x[MAX_RIDGES + 2], z[MAX_RIDGES + 2];
+    float xi = (float)r->xi, qc = 0.5f * (float)prop->gme, wavelength = 6.2831853f / (float)prop->wn;
+    int gap = (int)ceil(RIDGE_GAP_M / xi), cur = first, n = 1;
+    float zl = (float)ray_z(r, last);
+    x[0] = 0.0f;
+    z[0] = (float)ray_z(r, 0) + (float)prop->hg[0];
+    x[n] = (float)first * xi;
+    z[n++] = (float)ray_z(r, first);
+    while (n < MAX_RIDGES && last - cur > 2 * gap) {
+        float z0 = z[n-1];
+        int f = ray_horizon(r, p, cur, last - cur, gap, last - cur - gap + 1, 0, z0, qc,
+                            rise(z0, zl, (float)(last - cur) * xi, qc));
+        if (!f) break;
+        cur += f;
+        x[n] = (float)cur * xi;
+        z[n++] = (float)ray_z(r, cur);
+    }
+    if (n == 2) return 0.0f;
+    x[n] = (float)last * xi;
+    z[n++] = zl;
+    x[n] = (float)r->np * xi;
+    z[n++] = (float)ray_z(r, r->np) + (float)prop->hg[1];
+    float all = edges_loss(x, z, n, qc, wavelength);
+    x[2] = x[n-2]; z[2] = z[n-2];
+    x[3] = x[n-1]; z[3] = z[n-1];
+    return RIDGE_WEIGHT * (all - edges_loss(x, z, 4, qc, wavelength));
+}
+
+static void ray_z1sq1(private const ray_t* r, real_t x1, real_t x2,
+                      private real_t* z0, private real_t* zn)
+{
+    real_t xn = (real_t)r->np;
+    real_t xa = (int)FDIM(x1 / r->xi, (real_t)0.0);
+    real_t xb = xn - (int)FDIM(xn, x2 / r->xi);
+    if (xb <= xa) {
+        xa = FDIM(xa, (real_t)1.0);
+        xb = xn - FDIM(xn, xb + (real_t)1.0);
+    }
+    int ja = (int)xa, jb = (int)xb;
+    int n = jb - ja;
+    int zja = ray_z(r, ja), zjb = ray_z(r, jb);
+    int s0 = 0;
+    long s1 = 0;        /* sum of z * 2x, 2x = 2m - n is an integer */
+    long c = r->c0 + r->dc * (long)(ja + 1), y = r->r0 + r->dr * (long)(ja + 1);
+    for (int m = 1; m < n; m++) {
+        int z = (int)r->surf[(size_t)(int)(y >> 32) * (size_t)r->w + (size_t)(int)(c >> 32)];
+        s0 += z;
+        s1 += (long)(z * (2 * m - n));
+        c += r->dc; y += r->dr;
+    }
+    xa = (real_t)n;
+    xb -= (real_t)0.5 * xa;
+    real_t a = (real_t)0.5 * (real_t)(zja + zjb) + (real_t)s0;
+    real_t b = (real_t)-0.25 * (real_t)(zja - zjb) * xa + (real_t)0.5 * (real_t)s1;
+    a /= xa;
+    b = b * (real_t)12.0 / ((xa * xa + (real_t)2.0) * xa);
+    *z0 = a - b * xb;
+    *zn = a + b * (xn - xb);
+}
+
+static real_t ray_d1thx(private const ray_t* r, real_t x1, real_t x2)
+{
+    float s[D1THX_LEN];
+    int np = r->np, ka, kb, n, k, j;
+    float sn, za, zb;
+    real_t xa = x1 / r->xi, xb = x2 / r->xi;
+    if (xb - xa < (real_t)2.0) return (real_t)0.0;
+    ka = imin(imax(4, (int)((real_t)0.1 * (xb - xa + (real_t)8.0))), 25);
+    n = 10 * ka - 5;
+    kb = n - ka + 1;
+    sn = n - 1;
+    s[0] = sn;
+    s[1] = 1.0f;
+    xb = (xb - xa) / sn;
+    k = (int)(xa + (real_t)1.0);
+    xa -= (real_t)k;
+    for (j = 0; j < n; j++) {
+        if (xa > (real_t)0.0 && k < np) {     /* closed form of the while loop */
+            int adv = imin((int)ceil(xa), np - k);
+            xa -= (real_t)adv;
+            k += adv;
+        }
+        int z1 = ray_z(r, k), z0 = ray_z(r, k - 1);
+        s[j+2] = (float)z1 + (float)(z1 - z0) * (float)xa;
+        xa += xb;
+    }
+    z1sq1(s, 0.0f, sn, &za, &zb);
+    zb = (zb - za) / sn;
+    return (real_t)spread(s + 2, n, za, zb, ka - 1, n - kb) / ((real_t)1.0 - (real_t)0.8 * exp(-(x2 - x1) / (real_t)50.0e3));
+}
+
+static void ray_qlrpfl(private const ray_t* r, private const peaks_t* peaks, private prop_type* prop,
+                       private propa_type* propa, private itm_state* st, int rough)
+{
+    int j, edge[2];
+    real_t xl[2], q, za, zb, temp;
+    prop->dist = (real_t)r->np * r->xi;
+    ray_hzns(r, peaks, prop, edge);
+    for (j = 0; j < 2; j++)
+        xl[j] = rmin((real_t)15.0 * prop->hg[j], (real_t)0.1 * prop->dl[j]);
+    xl[1] = prop->dist - xl[1];
+    prop->dh = ray_d1thx(r, xl[0], xl[1]);
+    int los = prop->dl[0] + prop->dl[1] > (real_t)1.5 * prop->dist;
+    if (los) {
+        ray_z1sq1(r, xl[0], xl[1], &za, &zb);
+    } else {
+        ray_z1sq1(r, xl[0], (real_t)0.9 * prop->dl[0], &za, &q);
+        ray_z1sq1(r, prop->dist - (real_t)0.9 * prop->dl[1], xl[1], &q, &zb);
+    }
+    prop->he[0] = prop->hg[0] + FDIM((real_t)ray_z(r, 0), za);
+    prop->he[1] = prop->hg[1] + FDIM((real_t)ray_z(r, r->np), zb);
+    if (los) {
+        for (j = 0; j < 2; j++)
+            prop->dl[j] = sqrt((real_t)2.0 * prop->he[j] / prop->gme) * exp((real_t)-0.07 * sqrt(prop->dh / rmax(prop->he[j], (real_t)5.0)));
+        q = prop->dl[0] + prop->dl[1];
+        if (q <= prop->dist) {
+            temp = prop->dist / q;
+            q = temp * temp;
+            for (j = 0; j < 2; j++) {
+                prop->he[j] *= q;
+                prop->dl[j] = sqrt((real_t)2.0 * prop->he[j] / prop->gme) * exp((real_t)-0.07 * sqrt(prop->dh / rmax(prop->he[j], (real_t)5.0)));
+            }
+        }
+        for (j = 0; j < 2; j++) {
+            q = sqrt((real_t)2.0 * prop->he[j] / prop->gme);
+            prop->the[j] = ((real_t)0.65 * prop->dh * (q / prop->dl[j] - (real_t)1.0) - (real_t)2.0 * prop->he[j]) / q;
+        }
+    }
+    prop->mdp = -1;
+    lrprop((real_t)0.0, prop, propa, st);
+    if (rough && edge[1] > edge[0]) {
+        real_t extra = (real_t)ridge_loss(r, peaks, prop, edge[0], edge[1]);
+        if (extra != (real_t)0.0) {
+            /* what the air scatters does not care about ridges */
+            q = ascat((real_t)0.0, prop, propa, st);
+            q = ascat(prop->dist, prop, propa, st);
+            prop->aref = rmax((real_t)0.0, rmin(prop->aref + extra, rmax(prop->aref, q)));
+        }
+    }
+}
+
+/* The tables of peaks_t, one work-item per block. */
+__kernel void build_near(__global const short* surf, int w, int h, __global short* out, int out_w)
+{
+    int bx = (int)get_global_id(0), by = (int)get_global_id(1), b = 1 << NEAR_SHIFT;
+    int x0 = imax(0, bx * b - b), x1 = imin(w, bx * b + 2 * b);
+    int y0 = imax(0, by * b - b), y1 = imin(h, by * b + 2 * b);
+    short top = -32768;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            top = max(top, surf[(size_t)y * (size_t)w + (size_t)x]);
+    out[(size_t)by * (size_t)out_w + (size_t)bx] = top;
+}
+
+__kernel void build_far(__global const short* near, int w, int h, __global short* out, int out_w)
+{
+    int bx = (int)get_global_id(0), by = (int)get_global_id(1), b = 1 << (FAR_SHIFT - NEAR_SHIFT);
+    int x0 = imax(0, bx * b - b), x1 = imin(w, bx * b + 2 * b);
+    int y0 = imax(0, by * b - b), y1 = imin(h, by * b + 2 * b);
+    short top = -32768;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            top = max(top, near[(size_t)y * (size_t)w + (size_t)x]);
+    out[(size_t)by * (size_t)out_w + (size_t)bx] = top;
+}
+
+/* One work-item per cell of rows [row_start, row_start + get_global_size(1)).
+ * link_const = 10*log10(1000 * tx_power_w) + tx_gain + 2.14 + rx_gain, so
+ * dbm = link_const - loss (algebraically identical to the CPU runner).
+ * out_* are tile-relative; err_counts has 6 bins like ultra_main.cpp. */
+__kernel void itm_stream_kernel(
+    __global const short* surface, int surf_w, int surf_h,
+    __global const short* near, __global const short* far, int near_w, int far_w,
+    int tx_col, int tx_row, real_t resolution,
+    real_t tht_m, real_t rht_m,
+    real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
+    real_t frq_mhz, int radio_climate, int pol, real_t zc, real_t zr,
+    real_t link_const, real_t rx_sensitivity_dbm,
+    int tile_x0, int tile_y0, int tile_w, int row_start, int step, long radius2, int rough,
+    __global short* out_signal, __global uchar* out_mask,
+    __global volatile int* err_counts)
+{
+    int lc = (int)get_global_id(0);
+    int gr = (int)get_global_id(1);
+    if (lc >= tile_w) return;
+    int lr = row_start + gr;
+    size_t cell = (size_t)lr * (size_t)tile_w + (size_t)lc;
+    int col = tile_x0 + lc * step, row = tile_y0 + lr * step;
+    long ddx = col - tx_col, ddy = row - tx_row;
+    if (radius2 >= 0 && ddx * ddx + ddy * ddy > radius2) {
+        out_signal[cell] = -32768;
+        out_mask[cell] = 0;
+        return;
+    }
+
+    peaks_t peaks = {near, far, near_w, far_w};
+    ray_t ray;
+    ray_init(&ray, surface, surf_w, surf_h, tx_col, tx_row,
+             col, row, resolution);
+
+    prop_type prop = {0};
+    propv_type propv = {0};
+    propa_type propa = {0};
+    itm_state st = {0};
     prop.hg[0] = tht_m;
     prop.hg[1] = rht_m;
-    propv.klim = radio_climate;
-    prop.kwx = 0;
-    propv.lvar = 5;
     prop.mdp = -1;
-    zc = qerfi(conf);
-    zr = qerfi(rel);
-    np = (int)elev[0];
-    eno = eno_ns_surfref;
-    enso = (real_t)0.0;
-    q = enso;
-    if (q <= (real_t)0.0) {
-        ja = (int)((real_t)3.0 + (real_t)0.1 * elev[0]);
-        jb = np - ja + 6;
-        for (i = ja-1; i < jb; ++i)
-            zsys += elev[i];
-        zsys /= (jb - ja + 1);
-        q = eno;
-    }
+    propv.klim = radio_climate;
+    propv.lvar = 5;
     propv.mdvar = 12;
-    qlrps(frq_mhz, zsys, q, pol, eps_dielect, sgm_conductivity, &prop);
-    qlrpfl(elev, propv.klim, propv.mdvar, &prop, &propa, &propv, st, scratch);
-    fs = (real_t)32.45 + (real_t)20.0 * log10(frq_mhz) + (real_t)20.0 * log10(prop.dist / (real_t)1000.0);
-    *dbloss = avar(zr, (real_t)0.0, zc, &prop, &propv) + fs;
-    *errnum = prop.kwx;
-}
 
-/* ----------------------------------------------------------------------- */
-/* kernel entry (Phase 2): one work-item per pre-built profile             */
-/* ----------------------------------------------------------------------- */
+    /* mean elevation of the central 80 % (elev[] indices ja-1..jb-1) */
+    int ja = (int)((real_t)3.0 + (real_t)0.1 * (real_t)ray.np);
+    int jb = ray.np - ja + 6;
+    real_t zsys = ray_mean(&ray, ja - 3, imin(jb - 3, ray.np));
 
-__kernel void itm_p2p_kernel(
-    __global const real_t* profiles,   /* num_profiles x stride */
-    int stride,
-    __global real_t* scratch,          /* num_profiles x D1THX_SCRATCH_LEN */
-    real_t tht_m, real_t rht_m,
-    real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
-    real_t frq_mhz, int radio_climate, int pol,
-    real_t conf, real_t rel,
-    __global real_t* out_dbloss,       /* num_profiles */
-    __global int* out_errnum,          /* num_profiles */
-    int num_profiles)
-{
-    int gid = get_global_id(0);
-    if (gid >= num_profiles) return;
+    qlrps(frq_mhz, zsys, eno_ns_surfref, pol, eps_dielect, sgm_conductivity, &prop);
+    ray_qlrpfl(&ray, &peaks, &prop, &propa, &st, rough);
+    real_t loss = avar(zr, (real_t)0.0, zc, &prop, &propv)
+        + (real_t)32.45 + (real_t)20.0 * log10(frq_mhz)
+        + (real_t)20.0 * log10(prop.dist / (real_t)1000.0);
 
-    itm_state st;
-    /* zero-initialise state */
-    st.wd1=(real_t)0.0; st.xd1=(real_t)0.0; st.afo=(real_t)0.0; st.qk=(real_t)0.0; st.aht=(real_t)0.0; st.xht=(real_t)0.0;
-    st.wls=(real_t)0.0;
-    st.ad=(real_t)0.0; st.rr=(real_t)0.0; st.etq=(real_t)0.0; st.h0s=(real_t)0.0;
-    st.wlos=0; st.wscat=0; st.dmin=(real_t)0.0; st.xae=(real_t)0.0;
-
-    __global real_t* prof = (__global real_t*)(profiles + (size_t)gid * (size_t)stride);
-    __global real_t* scr  = scratch + (size_t)gid * (size_t)D1THX_SCRATCH_LEN;
-
-    real_t dbloss = (real_t)0.0;
-    int errnum = 0;
-    point_to_point_ITM_cl(prof, tht_m, rht_m, eps_dielect, sgm_conductivity,
-                          eno_ns_surfref, frq_mhz, radio_climate, pol, conf, rel,
-                          &st, scr, &dbloss, &errnum);
-    out_dbloss[gid] = dbloss;
-    out_errnum[gid] = errnum;
-}
-
-/* ----------------------------------------------------------------------- */
-/* profile builder (matches ultra_main.cpp run_itm_path exactly)           */
-/* ----------------------------------------------------------------------- */
-
-static void build_profile_cl(__global const short* surface, int surf_w, int surf_h,
-                             int tx_col, int tx_row, int rx_col, int rx_row,
-                             real_t resolution,
-                             __global real_t* elev, int stride)
-{
-    int dx = rx_col - tx_col;
-    int dy = rx_row - tx_row;
-    real_t dist_cells = sqrt((real_t)dx * (real_t)dx + (real_t)dy * (real_t)dy);
-    real_t dist = rmax(resolution, dist_cells * resolution);
-    int segments = imax(1, (int)ceil(dist_cells));
-    elev[0] = (real_t)segments;
-    elev[1] = dist / (real_t)segments;
-    real_t inv_segs = (real_t)1.0 / (real_t)segments;
-    for (int i = 0; i <= segments; i++) {
-        real_t t = (real_t)i * inv_segs;
-        int col = imin(imax((int)round((real_t)tx_col + (real_t)dx * t), 0), surf_w - 1);
-        int row = imin(imax((int)round((real_t)tx_row + (real_t)dy * t), 0), surf_h - 1);
-        elev[i + 2] = (real_t)surface[(size_t)row * (size_t)surf_w + (size_t)col];
-    }
-    for (int i = segments + 3; i < segments + 16 && i < stride; i++)
-        elev[i] = elev[segments + 2];
-}
-
-/* ----------------------------------------------------------------------- */
-/* per-cell kernel: one work-item per output cell                           */
-/* builds profile on-device, runs ITM, writes signal_i16 + mask_u8          */
-/* ----------------------------------------------------------------------- */
-
-__kernel void itm_cells_kernel(
-    __global const short* surface,   /* int16 elevation grid */
-    int surf_w, int surf_h,
-    int tx_col, int tx_row,
-    real_t resolution,
-    real_t tht_m, real_t rht_m,
-    real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
-    real_t frq_mhz, int radio_climate, int pol,
-    real_t conf, real_t rel,
-    real_t tx_power_w, real_t tx_gain_dbi, real_t rx_gain_dbi,
-    real_t rx_sensitivity_dbm,
-    int tile_x0, int tile_y0, int tile_w, int tile_h,
-    int batch_start, int batch_count, int total_cells,
-    __global real_t* prof_pool,     /* batch_count x stride_prof */
-    int stride_prof,
-    __global real_t* scratch_pool,  /* batch_count x D1THX_SCRATCH_LEN */
-    __global short* out_signal,     /* total_cells, dbm_x10_i16 */
-    __global uchar* out_mask)       /* total_cells, 0/1 */
-{
-    int gid = get_global_id(0);
-    if (gid >= batch_count) return;
-    int cell_idx = batch_start + gid;
-    if (cell_idx >= total_cells) return;
-
-    int local_col = cell_idx % tile_w;
-    int local_row = cell_idx / tile_w;
-    int col = tile_x0 + local_col;
-    int row = tile_y0 + local_row;
-
-    __global real_t* elev = prof_pool + (size_t)gid * (size_t)stride_prof;
-    __global real_t* scr  = scratch_pool + (size_t)gid * (size_t)D1THX_SCRATCH_LEN;
-
-    build_profile_cl(surface, surf_w, surf_h, tx_col, tx_row, col, row,
-                     resolution, elev, stride_prof);
-
-    /* Ensure profile writes are visible to the ITM computation. */
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-
-    itm_state st;
-    st.wd1=(real_t)0.0; st.xd1=(real_t)0.0; st.afo=(real_t)0.0; st.qk=(real_t)0.0;
-    st.aht=(real_t)0.0; st.xht=(real_t)0.0; st.wls=(real_t)0.0;
-    st.ad=(real_t)0.0; st.rr=(real_t)0.0; st.etq=(real_t)0.0; st.h0s=(real_t)0.0;
-    st.wlos=0; st.wscat=0; st.dmin=(real_t)0.0; st.xae=(real_t)0.0;
-
-    real_t dbloss = (real_t)0.0;
-    int errnum = 0;
-    point_to_point_ITM_cl(elev, tht_m, rht_m, eps_dielect, sgm_conductivity,
-                          eno_ns_surfref, frq_mhz, radio_climate, pol, conf, rel,
-                          &st, scr, &dbloss, &errnum);
-
-    real_t erp_w = tx_power_w * pow((real_t)10.0, tx_gain_dbi / (real_t)10.0);
-    real_t rxp_w = erp_w / pow((real_t)10.0, (dbloss - (real_t)2.14) / (real_t)10.0);
-    real_t dbm = (real_t)10.0 * log10(rxp_w * (real_t)1000.0) + rx_gain_dbi;
-
-    int sig_i = (int)round(dbm * (real_t)10.0);
-    sig_i = imin(imax(sig_i, -32768), 32767);
-    out_signal[cell_idx] = (short)sig_i;
-    out_mask[cell_idx] = (uchar)(dbm >= rx_sensitivity_dbm ? 1 : 0);
-}
-
-/* ---- debug: dump a single profile built on-device ---- */
-
-__kernel void debug_profile_kernel(
-    __global const short* surface, int surf_w, int surf_h,
-    int tx_col, int tx_row, real_t resolution,
-    int rx_col, int rx_row,
-    __global real_t* out_profile, int stride)
-{
-    build_profile_cl(surface, surf_w, surf_h, tx_col, tx_row, rx_col, rx_row,
-                     resolution, out_profile, stride);
-}
-
-/* ---- two-kernel pipeline: build profiles, then run ITM separately ---- */
-/* Splitting into two kernels prevents the compiler from cross-optimizing
- * the profile writer and the ITM reader, which can change FP64 roundings. */
-
-__kernel void build_profiles_kernel(
-    __global const short* surface, int surf_w, int surf_h,
-    int tx_col, int tx_row, real_t resolution,
-    int tile_x0, int tile_y0, int tile_w, int tile_h,
-    int batch_start, int batch_count, int total_cells,
-    __global real_t* prof_pool, int stride_prof)
-{
-    int gid = get_global_id(0);
-    if (gid >= batch_count) return;
-    int cell_idx = batch_start + gid;
-    if (cell_idx >= total_cells) return;
-    int local_col = cell_idx % tile_w;
-    int local_row = cell_idx / tile_w;
-    int col = tile_x0 + local_col;
-    int row = tile_y0 + local_row;
-    __global real_t* elev = prof_pool + (size_t)gid * (size_t)stride_prof;
-    build_profile_cl(surface, surf_w, surf_h,
-                     tx_col, tx_row, col, row, resolution, elev, stride_prof);
-}
-
-__kernel void itm_p2p_signal_kernel(
-    __global real_t* profiles, int stride,
-    __global real_t* scratch,
-    real_t tht_m, real_t rht_m,
-    real_t eps_dielect, real_t sgm_conductivity, real_t eno_ns_surfref,
-    real_t frq_mhz, int radio_climate, int pol,
-    real_t conf, real_t rel,
-    real_t tx_power_w, real_t tx_gain_dbi, real_t rx_gain_dbi,
-    real_t rx_sensitivity_dbm,
-    int batch_start, int batch_count, int total_cells,
-    __global short* out_signal,
-    __global uchar* out_mask)
-{
-    int gid = get_global_id(0);
-    if (gid >= batch_count) return;
-    int cell_idx = batch_start + gid;
-    if (cell_idx >= total_cells) return;
-
-    __global real_t* prof = profiles + (size_t)gid * (size_t)stride;
-    __global real_t* scr  = scratch + (size_t)gid * (size_t)D1THX_SCRATCH_LEN;
-
-    itm_state st;
-    st.wd1=(real_t)0.0; st.xd1=(real_t)0.0; st.afo=(real_t)0.0; st.qk=(real_t)0.0;
-    st.aht=(real_t)0.0; st.xht=(real_t)0.0; st.wls=(real_t)0.0;
-    st.ad=(real_t)0.0; st.rr=(real_t)0.0; st.etq=(real_t)0.0; st.h0s=(real_t)0.0;
-    st.wlos=0; st.wscat=0; st.dmin=(real_t)0.0; st.xae=(real_t)0.0;
-
-    real_t dbloss = (real_t)0.0;
-    int errnum = 0;
-    point_to_point_ITM_cl(prof, tht_m, rht_m, eps_dielect, sgm_conductivity,
-                          eno_ns_surfref, frq_mhz, radio_climate, pol, conf, rel,
-                          &st, scr, &dbloss, &errnum);
-
-    real_t erp_w = tx_power_w * pow((real_t)10.0, tx_gain_dbi / (real_t)10.0);
-    real_t rxp_w = erp_w / pow((real_t)10.0, (dbloss - (real_t)2.14) / (real_t)10.0);
-    real_t dbm = (real_t)10.0 * log10(rxp_w * (real_t)1000.0) + rx_gain_dbi;
-    int sig_i = (int)round(dbm * (real_t)10.0);
-    sig_i = imin(imax(sig_i, -32768), 32767);
-    out_signal[cell_idx] = (short)sig_i;
-    out_mask[cell_idx] = (uchar)(dbm >= rx_sensitivity_dbm ? 1 : 0);
+    real_t dbm = link_const - loss;
+    out_signal[cell] = (short)clamp((int)round(dbm * (real_t)10.0), -32767, 32767);
+    out_mask[cell] = (uchar)(dbm >= rx_sensitivity_dbm ? 1 : 0);
+    atomic_inc(&err_counts[(prop.kwx >= 0 && prop.kwx < 5) ? prop.kwx : 5]);
 }

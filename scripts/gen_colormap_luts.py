@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate src/render/colormaps.ts: 256-entry RGB lookup tables for the
+"""Generate src/render/colormaps.ts and backend/ultra/colormaps.json: 256-entry RGB lookup tables for the
 colormaps the Display panel offers, sampled from matplotlib exactly like
 the legacy backend's GeoTIFF palette was (plt.get_cmap(name, 256)).
 
 Usage: python3 scripts/gen_colormap_luts.py
 """
 
+import json
 import os
 
 import matplotlib
@@ -34,6 +35,7 @@ COLORMAPS = ["plasma", "CMRmap", "cool", "viridis", "turbo", "jet", "mesh"]
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, "src", "render", "colormaps.ts")
+OUT_JSON = os.path.join(REPO, "backend", "ultra", "colormaps.json")
 
 
 def lut_hex(name: str) -> str:
@@ -74,6 +76,8 @@ export function colormapLut(name: string): Uint8Array {{
 """
     with open(OUT, "w") as f:
         f.write(content)
+    with open(OUT_JSON, "w") as f:
+        json.dump({name: lut_hex(name) for name in COLORMAPS}, f, indent=1)
     print(f"wrote {OUT} ({len(COLORMAPS)} colormaps)")
 
 

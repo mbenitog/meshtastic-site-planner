@@ -40,6 +40,7 @@
     <div id="map" ref="map"></div>
 
     <MapLegend />
+    <LinkProfile :drawer-open="panelOpen" />
 
     <!-- First-run hint, shown until there's a site or it's dismissed. -->
     <div v-if="showOnboarding" class="pointer-events-none absolute inset-x-0 top-[116px] z-[1000] flex justify-center px-4 lg:top-[72px]">
@@ -65,6 +66,7 @@
       <Section title="Simulation Options"><Simulation /></Section>
       <Section title="Display" :default-open="true"><Display /></Section>
       <Section title="Point-to-point link"><PointToPoint /></Section>
+      <Section title="Network planning"><NetworkPlanning /></Section>
 
       <div v-if="store.localSites.length" class="pt-1">
         <div class="mb-2 text-xs font-bold tracking-[0.08em] text-ink-muted uppercase">Simulated sites</div>
@@ -132,6 +134,10 @@
           <small class="text-[0.8125rem] text-ink-muted">{{ progressLabel() }}</small>
         </div>
 
+        <p class="mt-hint mb-2">
+          {{ store.splatParams.simulation.ultra_backend ? 'Measured surface' : 'Basic terrain, no buildings' }}
+          <template v-if="detailM(store.splatParams.simulation)">· {{ detailM(store.splatParams.simulation) }} m squares</template>
+        </p>
         <div class="flex gap-2">
           <button
             id="runSimulation"
@@ -174,6 +180,7 @@
 </template>
 
 <script setup lang="ts">
+import { detailM } from './ultraBackend.ts';
 import { ref, computed, onMounted } from 'vue';
 import Transmitter from './components/Transmitter.vue';
 import Receiver from './components/Receiver.vue';
@@ -181,9 +188,11 @@ import Environment from './components/Environment.vue';
 import Simulation from './components/Simulation.vue';
 import Display from './components/Display.vue';
 import PointToPoint from './components/PointToPoint.vue';
+import NetworkPlanning from './components/NetworkPlanning.vue';
 import AppDrawer from './components/ui/AppDrawer.vue';
 import Section from './components/ui/Section.vue';
 import MapLegend from './components/ui/MapLegend.vue';
+import LinkProfile from './components/ui/LinkProfile.vue';
 
 import { useStore } from './store.ts';
 import type { Site } from './types.ts';
@@ -239,8 +248,8 @@ const progressLabel = () => {
   if (!p) return '';
   if (store.splatParams.simulation.ultra_backend) {
     if (p.phase === 'terrain') return `Preparing measured surface (${Math.round(p.fraction * 100)}%)`;
-    if (p.phase === 'compute') return `Running ultra ITM tiles (${Math.round(p.fraction * 100)}%)`;
-    return 'Rendering ultra artifacts…';
+    if (p.phase === 'compute') return `Computing coverage (${Math.round(p.fraction * 100)}%)`;
+    return 'Finishing…';
   }
   if (p.phase === 'terrain') return `Downloading terrain (${p.completed}/${p.total} tiles)`;
   if (p.phase === 'compute') return `Computing coverage (${Math.round(p.fraction * 100)}%)`;

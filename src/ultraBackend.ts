@@ -1,47 +1,14 @@
+/* Client of the ultra backend (backend/ultra). Coverage is drawn from map tiles
+ * the server renders for each zoom level; the browser itself only downloads a
+ * small lat/lon preview grid, which feeds contours and exports. */
+
+import type { LinkProfilePoint } from './engine/core.ts';
 import type { CoverageProgress, CoverageResult } from './engine/CoverageEngine';
-import type { SplatParams } from './types';
+import { CLIMATE_CODES, POLARIZATION_CODES } from './engine/params';
+import type { CoverageStats } from './coverageStats';
+import type { DisplaySettings } from './map/overlay';
+import type { SplatParams, UltraSite, UltraSurfaceMode } from './types';
 import { defaultUltraBackendUrl } from './utils';
-
-interface UltraJobResponse {
-  job_id: string;
-  status: string;
-  artifact_urls: Record<string, string>;
-  progress?: UltraProgress;
-}
-
-interface UltraProgress {
-  phase: CoverageProgress['phase'];
-  fraction: number;
-}
-
-interface UltraJobState extends UltraJobResponse {
-  request: {
-    lat: number;
-    lon: number;
-    radius_km: number;
-  };
-}
-
-export type UltraSurfaceMode =
-  | 'lod_dtm_plus_buildings'
-  | 'dtm_plus_buildings_2_5m'
-  | 'dtm_plus_surface_2_5m'
-  | 'dtm_only';
-
-interface UltraCoverageMeta {
-  width: number;
-  height: number;
-  model: string;
-}
-
-interface UltraCoverageProbe {
-  availability: Record<
-    string,
-    { available: boolean; error?: string; ncols?: number; nrows?: number; min_value?: number; max_value?: number }
-  >;
-  recommended_surface_mode: UltraSurfaceMode;
-  elevation?: UltraElevationProbe;
-}
 
 export interface UltraElevationProbe {
   available: boolean;
@@ -61,277 +28,323 @@ export interface UltraElevationProbe {
   error?: string;
 }
 
-const SURFACE_MODE_LABELS: Record<UltraSurfaceMode, string> = {
-  lod_dtm_plus_buildings: 'LOD (2.5 m detail + 5 m surface fallback)',
-  dtm_plus_buildings_2_5m: 'Strict 2.5 m (fail if unavailable)',
-  dtm_plus_surface_2_5m: '2.5 m + vegetation (fail if unavailable)',
-  dtm_only: 'DTM 5 m only (no buildings)',
-};
+export const SURFACE_MODES: Array<{ value: UltraSurfaceMode; label: string }> = [
+  { value: 'lod_dtm_plus_buildings', label: 'Terrain + buildings' },
+  { value: 'lod_dtm_plus_surface', label: 'Terrain + buildings + trees' },
+  { value: 'dtm_only', label: 'Bare terrain' },
+];
 
-export function describeSurfaceMode(mode: UltraSurfaceMode): string {
-  return SURFACE_MODE_LABELS[mode] ?? mode;
+/** Range presets, km, and the cell the backend uses up to each (DETAIL in
+ * backend/ultra/surface.py). */
+export const RANGES = [
+  { km: 10, cellM: 2.5 },
+  { km: 30, cellM: 2.5 },
+  { km: 50, cellM: 2.5 },
+  { km: 100, cellM: 5 },
+  { km: 150, cellM: 5 },
+];
+
+/** Size in metres of the squares a run with these settings will have. */
+export function detailM(s: SplatParams['simulation']): number | undefined {
+  if (!s.ultra_backend) return s.high_resolution ? 30 : 90;
+  return RANGES.find((r) => Number(s.simulation_extent) <= r.km)?.cellM;
 }
 
-export async function probeUltraCoverage(
-  baseUrl: string,
-  lat: number,
-  lon: number,
-  radiusMeters: number,
-  signal?: AbortSignal,
-): Promise<UltraCoverageProbe> {
-  return readJson<UltraCoverageProbe>(joinUrl(baseUrl, '/coverage/probe'), {
-    method: 'POST',
-    signal,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ lat, lon, radius_m: radiusMeters }),
-  });
+export interface BestSite {
+  lat: number;
+  lon: number;
+  elevation_m: number;
+  covered_km2: number;
+  added_km2: number;
 }
 
-export async function probeUltraElevation(
-  baseUrl: string,
-  lat: number,
-  lon: number,
-  signal?: AbortSignal,
-): Promise<UltraElevationProbe> {
-  return readJson<UltraElevationProbe>(joinUrl(baseUrl, '/elevation/probe'), {
-    method: 'POST',
-    signal,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ lat, lon }),
-  });
-}
-
-export async function cancelUltraJob(baseUrl: string, jobId: string): Promise<void> {
-  const response = await fetch(joinUrl(baseUrl, `/ultra/jobs/${jobId}/cancel`), {
-    method: 'POST',
-  });
-  if (!response.ok) throw new Error(`cancel failed: ${response.status}`);
-}
-
-import type { CoverageTile } from './types';
-
-interface UltraSurfaceMeta {
-  bounds_wgs84?: CoverageResult['bounds'];
-  corners_wgs84?: [[number, number], [number, number], [number, number], [number, number]];
-  mode?: string;
-  source_counts?: Record<string, number>;
-}
-
-export interface UltraBackendResult extends CoverageResult {
-  artifacts: {
-    coverageTiles?: CoverageTile[];
-    coveragePngUrl?: string;
-    coverageWorldUrl?: string;
-    coverageMetaUrl?: string;
-    coverageCoordinates?: [[number, number], [number, number], [number, number], [number, number]];
+interface UltraJob {
+  job_id: string;
+  status: 'queued' | 'building_surface' | 'running_native' | 'coverage_ready' | 'failed' | 'cancelled';
+  progress: { phase: CoverageProgress['phase']; fraction: number };
+  error?: string;
+  coverage?: {
+    preview: Pick<CoverageResult, 'width' | 'height' | 'bounds' | 'pixelDegrees'>;
+    bounds_wgs84: CoverageResult['bounds'];
+    no_signal: number;
+    stats: CoverageStats;
+    surface_mode: string;
+    rough_terrain?: boolean;
+    source_counts: Record<string, number>;
   };
-  surfaceMode?: string;
-  sourceCounts?: Record<string, number>;
+  result?: { sites: BestSite[] };
 }
 
-const RADIO_CLIMATE: Record<string, number> = {
-  equatorial: 1,
-  continental_subtropical: 2,
-  maritime_subtropical: 3,
-  desert: 4,
-  continental_temperate: 5,
-  maritime_temperate_over_land: 6,
-  maritime_temperate_over_sea: 7,
-};
-
-const POLARIZATION: Record<string, number> = {
-  horizontal: 0,
-  vertical: 1,
-};
-
-function joinUrl(base: string, path: string): string {
-  if (/^https?:\/\//i.test(path)) return path;
-  return `${base.replace(/\/$/, '')}${path}`;
+export interface NetworkStats {
+  covered_km2: number;
+  redundant_km2: number;
+  gap_km2: number;
+  nodes: Array<{ covered_km2: number; exclusive_km2: number }>;
 }
 
-async function readJson<T>(url: string, init?: RequestInit): Promise<T> {
+export interface Measurement {
+  lat: number;
+  lon: number;
+  rssi?: number;
+  snr?: number;
+}
+
+export interface MeasurementComparison {
+  used: number;
+  ignored: number;
+  bias_db?: number;
+  rmse_db?: number;
+  rmse_calibrated_db?: number;
+  suggested_calibration_db?: number;
+  points: Array<{ lat: number; lon: number; measured_dbm: number; predicted_dbm: number; error_db: number }>;
+}
+
+export interface UltraBackendResult {
+  result: CoverageResult;
+  stats: CoverageStats;
+  ultra: UltraSite;
+}
+
+export type NetworkMode = 'off' | 'signal' | 'count' | 'gaps';
+
+export function ultraBaseUrl(params: SplatParams): string {
+  return (params.simulation.ultra_backend_url || defaultUltraBackendUrl()).replace(/\/$/, '');
+}
+
+async function request(url: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(url, init);
-  if (!response.ok) throw new Error(`${url} failed: ${response.status}`);
-  const text = await response.text();
+  if (response.ok) return response;
+  let detail = '';
   try {
-    return JSON.parse(text) as T;
-  } catch (err) {
-    try {
-      // Standard JSON rejects NaN, Infinity, and -Infinity, which Python's
-      // json.dumps emits by default. Replace them with null so parsing succeeds.
-      const sanitized = text
-        .replace(/([:\[,\s])-?NaN\b/gi, '$1null')
-        .replace(/([:\[,\s])-?Infinity\b/gi, '$1null');
-      return JSON.parse(sanitized) as T;
-    } catch {
-      console.error(`Failed to parse JSON from ${url}:`, text.slice(0, 500));
-      throw err;
-    }
+    const body = await response.json();
+    detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+  } catch {
+    /* not JSON: the status alone has to do */
   }
+  throw new Error(`Ultra backend: ${detail || `HTTP ${response.status}`}`);
 }
 
-async function readArrayBuffer(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-  const response = await fetch(url, { signal });
-  if (!response.ok) throw new Error(`${url} failed: ${response.status}`);
-  return response.arrayBuffer();
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  return (await request(url, { signal })).json() as Promise<T>;
+}
+
+async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await request(url, {
+    method: 'POST',
+    signal,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return response.json() as Promise<T>;
+}
+
+export function probeUltraElevation(
+  baseUrl: string,
+  lat: number,
+  lon: number,
+  signal?: AbortSignal
+): Promise<UltraElevationProbe> {
+  return postJson(`${baseUrl}/elevation/probe`, { lat, lon }, signal);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const id = window.setTimeout(resolve, ms);
-    signal?.addEventListener(
-      'abort',
-      () => {
-        window.clearTimeout(id);
-        reject(new DOMException('Aborted', 'AbortError'));
-      },
-      { once: true }
-    );
+    const abort = () => {
+      clearTimeout(id);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const id = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
   });
 }
 
-function emitProgress(progress: UltraProgress | undefined, onProgress?: (p: CoverageProgress) => void): void {
-  if (!progress || !onProgress) return;
-  const fraction = Math.max(0, Math.min(1, progress.fraction));
-  onProgress({ phase: progress.phase, completed: Math.round(fraction * 100), total: 100, fraction });
+interface RunOptions {
+  signal?: AbortSignal;
+  onProgress?: (p: CoverageProgress) => void;
 }
 
-async function waitForUltraJob(
-  baseUrl: string,
-  jobId: string,
-  signal?: AbortSignal,
-  onProgress?: (p: CoverageProgress) => void
-): Promise<UltraJobState> {
-  const deadline = Date.now() + 2 * 60 * 60 * 1000;
-  while (Date.now() < deadline) {
-    const state = await readJson<UltraJobState>(joinUrl(baseUrl, `/ultra/jobs/${jobId}`), { signal });
-    emitProgress(state.progress, onProgress);
-    if (state.status === 'coverage_ready' || state.status === 'failed' || state.status === 'surface_ready' || state.status === 'cancelled') {
-      return state;
-    }
-    await sleep(1500, signal);
-  }
+/** Submit a job and follow it to the end; aborting also cancels it on the server. */
+async function runJob(baseUrl: string, path: string, body: unknown, opts: RunOptions): Promise<UltraJob> {
+  let job = await postJson<UltraJob>(`${baseUrl}${path}`, body, opts.signal);
+  const jobUrl = `${baseUrl}/ultra/jobs/${job.job_id}`;
   try {
-    await cancelUltraJob(baseUrl, jobId);
-  } catch {
-    // Best-effort cancellation after client-side timeout.
+    for (let wait = 250; ; wait = Math.min(1500, wait * 1.3)) {
+      const { phase, fraction } = job.progress;
+      opts.onProgress?.({ phase, fraction, completed: Math.round(fraction * 100), total: 100 });
+      if (job.status === 'coverage_ready') return job;
+      if (job.status === 'cancelled') throw new DOMException('Cancelled', 'AbortError');
+      if (job.status === 'failed') throw new Error(`Ultra backend job failed: ${job.error ?? 'unknown error'}`);
+      await sleep(wait, opts.signal);
+      job = await getJson<UltraJob>(jobUrl, opts.signal);
+    }
+  } catch (error) {
+    if (opts.signal?.aborted) await fetch(`${jobUrl}/cancel`, { method: 'POST' }).catch(() => undefined);
+    throw error;
   }
-  throw new Error('Ultra backend job timed out');
 }
 
-export async function runUltraBackend(
+function jobRequest(params: SplatParams) {
+  const { transmitter: tx, receiver: rx, environment: env, simulation: sim } = params;
+  return {
+    lat: tx.tx_lat,
+    lon: tx.tx_lon,
+    radius_km: sim.simulation_extent,
+    frequency_mhz: tx.tx_freq,
+    tx_height_m: tx.tx_height,
+    rx_height_m: rx.rx_height,
+    tx_power_w: tx.tx_power,
+    tx_gain_dbi: tx.tx_gain,
+    rx_gain_dbi: rx.rx_gain,
+    system_loss_db: rx.rx_loss,
+    calibration_db: sim.ultra_calibration_db,
+    rx_sensitivity_dbm: rx.rx_sensitivity,
+    ground_dielectric: env.ground_dielectric,
+    ground_conductivity: env.ground_conductivity,
+    atmosphere_bending: env.atmosphere_bending,
+    radio_climate: CLIMATE_CODES[env.radio_climate],
+    polarization: POLARIZATION_CODES[env.polarization],
+    confidence: sim.situation_fraction / 100,
+    reliability: sim.time_fraction / 100,
+    surface_mode: sim.ultra_surface_mode,
+    rough_terrain: sim.ultra_rough_terrain,
+  };
+}
+
+export async function runUltraBackend(params: SplatParams, opts: RunOptions = {}): Promise<UltraBackendResult> {
+  const baseUrl = ultraBaseUrl(params);
+  const job = await runJob(baseUrl, '/ultra/jobs', jobRequest(params), opts);
+  const coverage = job.coverage;
+  if (!coverage) throw new Error('Ultra backend returned no coverage');
+
+  const { width, height, bounds, pixelDegrees } = coverage.preview;
+  const response = await request(`${baseUrl}/ultra/jobs/${job.job_id}/preview`, { signal: opts.signal });
+  const raw = new Int16Array(await response.arrayBuffer());
+  if (raw.length !== width * height) {
+    throw new Error(`Ultra preview size mismatch: expected ${width * height}, got ${raw.length}`);
+  }
+  const dbm = Float32Array.from(raw, (v) => (v === coverage.no_signal ? NaN : v / 10));
+  return {
+    result: {
+      dbm,
+      width,
+      height,
+      bounds,
+      pixelDegrees,
+      stats: { radials: 0, pages: 0, pagesWithData: 0, itmWarnings: [], elapsedMs: 0, workers: 1 },
+    },
+    stats: coverage.stats,
+    ultra: {
+      baseUrl,
+      jobId: job.job_id,
+      bounds: coverage.bounds_wgs84,
+      surfaceMode: coverage.surface_mode,
+      roughTerrain: coverage.rough_terrain,
+      sourceCounts: coverage.source_counts,
+    },
+  };
+}
+
+export async function findBestSites(
   params: SplatParams,
-  signal?: AbortSignal,
-  onProgress?: (p: CoverageProgress) => void,
-  options: { surfaceMode?: UltraSurfaceMode; onJobCreated?: (jobId: string) => void } = {},
-): Promise<UltraBackendResult> {
-  const baseUrl = params.simulation.ultra_backend_url || defaultUltraBackendUrl();
-  const surfaceMode: UltraSurfaceMode = options.surfaceMode ?? 'lod_dtm_plus_buildings';
-  const job = await readJson<UltraJobResponse>(joinUrl(baseUrl, '/ultra/jobs'), {
-    method: 'POST',
-    signal,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
+  searchRadiusKm: number,
+  existing: UltraSite[],
+  opts: RunOptions = {}
+): Promise<BestSite[]> {
+  const body = {
+    ...jobRequest(params),
+    search_radius_km: searchRadiusKm,
+    existing_jobs: existing.map((s) => s.jobId),
+  };
+  const job = await runJob(ultraBaseUrl(params), '/ultra/best-site', body, opts);
+  return job.result?.sites ?? [];
+}
+
+/** Level of each site at a point, dBm; null outside its radius. */
+export async function fetchUltraSignal(
+  sites: UltraSite[],
+  lat: number,
+  lon: number,
+  signal?: AbortSignal
+): Promise<Record<string, number | null>> {
+  const query = new URLSearchParams({ jobs: sites.map((s) => s.jobId).join(','), lat: String(lat), lon: String(lon) });
+  return (await getJson<{ dbm: Record<string, number | null> }>(`${sites[0].baseUrl}/ultra/signal?${query}`, signal)).dbm;
+}
+
+/** Measured heights from the transmitter to a point. ``radiusKm`` is the range
+ * of the run whose detail the profile should have. */
+export async function fetchUltraProfile(
+  params: SplatParams,
+  to: { lat: number; lon: number },
+  radiusKm?: number,
+  signal?: AbortSignal
+): Promise<LinkProfilePoint[]> {
+  const p = await postJson<{ distance_m: number[]; surface_m: number[]; ground_m: number[] }>(
+    `${ultraBaseUrl(params)}/ultra/profile`,
+    {
       lat: params.transmitter.tx_lat,
       lon: params.transmitter.tx_lon,
-      radius_km: params.simulation.simulation_extent,
-      frequency_mhz: params.transmitter.tx_freq,
-      tx_height_m: params.transmitter.tx_height,
-      rx_height_m: params.receiver.rx_height,
-      tx_power_w: params.transmitter.tx_power,
-      tx_gain_dbi: params.transmitter.tx_gain,
-      rx_gain_dbi: params.receiver.rx_gain,
-      rx_sensitivity_dbm: params.receiver.rx_sensitivity,
-      ground_dielectric: params.environment.ground_dielectric,
-      ground_conductivity: params.environment.ground_conductivity,
-      atmosphere_bending: params.environment.atmosphere_bending,
-      radio_climate: RADIO_CLIMATE[params.environment.radio_climate] ?? 5,
-      polarization: POLARIZATION[params.environment.polarization] ?? 1,
-      confidence: params.simulation.situation_fraction / 100,
-      reliability: params.simulation.time_fraction / 100,
-      resolution_m: 2.5,
-      surface_mode: surfaceMode,
-    }),
-  });
-  options.onJobCreated?.(job.job_id);
-  emitProgress(job.progress, onProgress);
-
-  return loadUltraJobResult(baseUrl, job.job_id, signal, onProgress);
+      to,
+      surface_mode: params.simulation.ultra_surface_mode,
+      radius_km: radiusKm,
+    },
+    signal
+  );
+  return p.distance_m.map((d, i) => ({ distanceKm: d / 1000, groundM: p.surface_m[i], bareM: p.ground_m[i] }));
 }
 
-export async function loadUltraJobResult(
-  baseUrl: string,
-  jobId: string,
-  signal?: AbortSignal,
-  onProgress?: (p: CoverageProgress) => void,
-): Promise<UltraBackendResult> {
-  const state = await waitForUltraJob(baseUrl, jobId, signal, onProgress);
-  if (state.status !== 'coverage_ready') {
-    throw new Error(`Ultra backend job ${state.status}.`);
-  }
+/** Free the server's disk space. Best effort: old results also expire there. */
+export function deleteUltraJob(site: UltraSite): void {
+  void fetch(`${site.baseUrl}/ultra/jobs/${site.jobId}`, { method: 'DELETE' }).catch(() => undefined);
+}
 
-  const metaUrl = state.artifact_urls.coverage_meta;
-  const surfaceMetaUrl = state.artifact_urls.surface_meta;
-  const signalUrl = state.artifact_urls.coverage_signal;
-  if (!metaUrl || !surfaceMetaUrl || !signalUrl) throw new Error('Ultra backend did not return coverage artifacts');
+function styleQuery(display: DisplaySettings, sensitivityDbm: number): URLSearchParams {
+  return new URLSearchParams({
+    cmap: display.color_scale,
+    min: String(display.min_dbm),
+    max: String(display.max_dbm),
+    threshold: String(sensitivityDbm),
+  });
+}
 
-  const [meta, surfaceMeta, rawSignal] = await Promise.all([
-    readJson<UltraCoverageMeta>(joinUrl(baseUrl, metaUrl), { signal }),
-    readJson<UltraSurfaceMeta>(joinUrl(baseUrl, surfaceMetaUrl), { signal }),
-    readArrayBuffer(joinUrl(baseUrl, signalUrl), signal),
-  ]);
-  const values = new Int16Array(rawSignal);
-  if (values.length !== meta.width * meta.height) {
-    throw new Error(`Ultra signal size mismatch: expected ${meta.width * meta.height}, got ${values.length}`);
-  }
-
-  const dbm = new Float32Array(values.length);
-  for (let i = 0; i < values.length; i++) dbm[i] = values[i] / 10;
-
-  let coverageTiles: CoverageTile[] | undefined;
-  if (state.artifact_urls.coverage_tiles) {
-    try {
-      const rawTiles = await readJson<
-        Array<{
-          url: string;
-          coordinates: [[number, number], [number, number], [number, number], [number, number]];
-          width?: number;
-          height?: number;
-        }>
-      >(joinUrl(baseUrl, state.artifact_urls.coverage_tiles), { signal });
-      coverageTiles = rawTiles.map((t) => ({
-        ...t,
-        url: joinUrl(baseUrl, t.url),
-      }));
-    } catch (e) {
-      console.warn('Failed to fetch coverage tiles manifest:', e);
-    }
-  }
-
-  const bounds = surfaceMeta.bounds_wgs84;
-  if (!bounds) throw new Error('Ultra backend did not return WGS84 surface bounds');
+/** MapLibre raster source of one or several coverages. MapLibre asks for the
+ * tiles in view at the current zoom, down to the native 2.5 m. */
+export function ultraTileSource(
+  sites: UltraSite[],
+  display: DisplaySettings,
+  sensitivityDbm: number,
+  mode: Exclude<NetworkMode, 'off'> = 'signal'
+) {
+  const query = styleQuery(display, sensitivityDbm);
+  query.set('jobs', sites.map((s) => s.jobId).join(','));
+  query.set('mode', mode);
+  const b = sites.map((s) => s.bounds);
   return {
-    dbm,
-    width: meta.width,
-    height: meta.height,
-    bounds,
-    pixelDegrees: (bounds.north - bounds.south) / Math.max(1, meta.height),
-    stats: {
-      radials: 0,
-      pages: 0,
-      pagesWithData: 0,
-      itmWarnings: [],
-      elapsedMs: 0,
-      workers: 1,
-    },
-    artifacts: {
-      coverageTiles,
-      coveragePngUrl: state.artifact_urls.coverage_png ? joinUrl(baseUrl, state.artifact_urls.coverage_png) : undefined,
-      coverageWorldUrl: state.artifact_urls.coverage_world ? joinUrl(baseUrl, state.artifact_urls.coverage_world) : undefined,
-      coverageMetaUrl: joinUrl(baseUrl, metaUrl),
-      coverageCoordinates: surfaceMeta.corners_wgs84,
-    },
-    surfaceMode: surfaceMeta.mode,
-    sourceCounts: surfaceMeta.source_counts,
+    type: 'raster' as const,
+    tiles: [`${sites[0].baseUrl}/ultra/tiles/{z}/{x}/{y}.png?${query}`],
+    tileSize: 512,
+    maxzoom: 15,
+    bounds: [
+      Math.min(...b.map((x) => x.west)),
+      Math.min(...b.map((x) => x.south)),
+      Math.max(...b.map((x) => x.east)),
+      Math.max(...b.map((x) => x.north)),
+    ] as [number, number, number, number],
   };
+}
+
+export function ultraExportUrl(site: UltraSite, display: DisplaySettings, sensitivityDbm: number): string {
+  return `${site.baseUrl}/ultra/jobs/${site.jobId}/export.zip?${styleQuery(display, sensitivityDbm)}`;
+}
+
+export function fetchNetworkStats(sites: UltraSite[], sensitivityDbm: number, signal?: AbortSignal): Promise<NetworkStats> {
+  const jobs = sites.map((s) => s.jobId).join(',');
+  return getJson(`${sites[0].baseUrl}/ultra/combined/stats?jobs=${jobs}&threshold=${sensitivityDbm}`, signal);
+}
+
+export function compareMeasurements(site: UltraSite, points: Measurement[]): Promise<MeasurementComparison> {
+  return postJson(`${site.baseUrl}/ultra/jobs/${site.jobId}/measurements`, { points });
 }

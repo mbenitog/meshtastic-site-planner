@@ -28,12 +28,10 @@ services:
       # On most Linux installs this is /etc/OpenCL/vendors/*.icd
       - /etc/OpenCL/vendors:/etc/OpenCL/vendors:ro
     environment:
-      # Enable the GPU kernel — this makes runner.py auto-select ultra_cli_opencl
-      ULTRA_OPENCL_KERNEL: /usr/local/share/ultra/itm_kernel.cl
-      # Optional: force a specific platform/device (run opencl_probe inside the
-      # container to find the right indices)
-      # ULTRA_OPENCL_PLATFORM: "0"
-      # ULTRA_OPENCL_DEVICE: "0"
+      # Use the GPUs (the default when there are any)
+      ULTRA_ENGINE: auto
+      # Optional: only some of them, by index or name
+      # ULTRA_OPENCL_DEVICES: "1,2"
     deploy:
       resources:
         reservations:
@@ -49,7 +47,7 @@ services:
     # To use: comment out the deploy section above, uncomment these lines,
     # and add `pocl-opencl-icd` to the Dockerfile.ultra runtime stage.
     # environment:
-    #   ULTRA_OPENCL_KERNEL: /usr/local/share/ultra/itm_kernel.cl
+    #   ULTRA_OPENCL_DEVICES: all_devices
     # apt install pocl-opencl-icd  # in the Dockerfile
 
 networks:

@@ -1,27 +1,34 @@
+from __future__ import annotations
+
+from functools import lru_cache
+
+import numpy as np
 from pyproj import Transformer
 
-
-_WGS84_TO_UTM30 = Transformer.from_crs("EPSG:4326", "EPSG:25830", always_xy=True)
-_UTM30_TO_WGS84 = Transformer.from_crs("EPSG:25830", "EPSG:4326", always_xy=True)
-
-
-def latlon_to_utm30(lat_deg: float, lon_deg: float) -> tuple[float, float]:
-    """Convert WGS84 lon-lat to EPSG:25830 meters.
-
-    Use PROJ/pyproj instead of the earlier closed-form approximation so the
-    overlay georeferencing is accurate across the full zone, including eastern
-    Spain where the approximation drifted enough to visibly misalign the map.
-    """
-    x, y = _WGS84_TO_UTM30.transform(lon_deg, lat_deg)
-    return float(x), float(y)
+PENINSULA = "EPSG:25830"  # ETRS89 / UTM 30N: mainland, Balearics, Ceuta, Melilla
+CANARIAS = "EPSG:4083"  # REGCAN95 / UTM 28N
 
 
-def utm30_to_latlon(x: float, y: float) -> tuple[float, float]:
-    """Convert EPSG:25830 meters to WGS84 lat-lon."""
-    lon, lat = _UTM30_TO_WGS84.transform(x, y)
-    return float(lat), float(lon)
+def crs_for(lat: float, lon: float) -> str:
+    """Projected CRS IGN publishes its elevation grids in for this location."""
+    return CANARIAS if lon < -12.0 and lat < 31.0 else PENINSULA
 
 
-def meter_bbox_around(lat: float, lon: float, radius_m: float) -> tuple[float, float, float, float]:
-    x, y = latlon_to_utm30(lat, lon)
-    return x - radius_m, y - radius_m, x + radius_m, y + radius_m
+@lru_cache(maxsize=None)
+def _transformers(crs: str) -> tuple[Transformer, Transformer]:
+    return (
+        Transformer.from_crs("EPSG:4326", crs, always_xy=True),
+        Transformer.from_crs(crs, "EPSG:4326", always_xy=True),
+    )
+
+
+def to_xy(lat, lon, crs: str = PENINSULA):
+    """WGS84 lat/lon -> projected metres. Accepts scalars or arrays."""
+    x, y = _transformers(crs)[0].transform(lon, lat)
+    return (x, y) if isinstance(x, np.ndarray) else (float(x), float(y))
+
+
+def to_latlon(x, y, crs: str = PENINSULA):
+    """Projected metres -> WGS84 (lat, lon). Accepts scalars or arrays."""
+    lon, lat = _transformers(crs)[1].transform(x, y)
+    return (lat, lon) if isinstance(lat, np.ndarray) else (float(lat), float(lon))

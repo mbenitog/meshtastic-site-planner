@@ -3,7 +3,17 @@ import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
+// The ultra backend (docs/ultra-dsm.md) when run next to the dev server.
+const proxy = { '/ultra-api': 'http://127.0.0.1:8000' }
+
 export default defineConfig(({ command }) => ({
+  server: {
+    proxy,
+    // Thousands of files that are no part of the web app; watching them can
+    // exhaust the system's inotify limit, which stops the server.
+    watch: { ignored: ['**/.cache/**', '**/.venv/**', '**/backend/**', '**/engine/**', '**/tests/**'] },
+  },
+  preview: { proxy },
   plugins: [vue(), tailwindcss()],
   // Relative asset paths in production so the build works unchanged at the
   // default GitHub Pages project URL (…github.io/meshtastic-site-planner/)
